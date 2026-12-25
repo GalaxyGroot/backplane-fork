@@ -1,7 +1,7 @@
 name: release
 # Slow packaging, kept apart from ci.yml. A tag vX.Y.Z (stable) or vX.Y.Z-beta.N (prerelease) builds, signs and publishes a GitHub release.
 # Run by hand (workflow_dispatch) it is a dry run: the archives and manifest.json are uploaded as workflow artifacts and nothing is published.
-# Signing needs the repo secret BACKPLANE_RELEASE_KEY (an ed25519 private key, PEM) and BACKPLANE_RELEASE_KEY_ID; without them nothing is published.
+# This fork has no BACKPLANE_RELEASE_KEY: a tag publishes the desktop archives and install.sh unsigned, and there is no Android app.
 on:
   push:
     tags: ['v*', '!v*-nightly.*']
@@ -25,10 +25,6 @@ on:
       broken_run:
         description: "smoke: a dry run with a newer tag than this one whose hub dies at its start: rolled back from"
         default: ""
-      android_only:
-        description: "only the Android app: the release-signed APK and AAB as the archive-android artifact, nothing else built"
-        type: boolean
-        default: false
       platforms:
         description: "Targets to build: all (default), linux (linux-x64 + linux-arm64), or linux-x64"
         type: choice
@@ -49,8 +45,6 @@ permissions:
   contents: read
 jobs:
   build:
-    # a dry run of the Android app alone skips the desktop builds (publish and smoke then skip too)
-    if: ${{ !inputs.android_only }}
     permissions:
       contents: read
       actions: read
@@ -555,126 +549,9 @@ jobs:
           path: ${{ env.ARCHIVE }}
           retention-days: 7
 
-  # The Android data app (dev.backplane.mobile), signed with the release key 0.14.1 shipped with (repo secrets BACKPLANE_ANDROID_*). A job of its own, so an Android failure
-  # is plain to see, and publish needs it: no release goes out without the APK. Its artifact is named archive-android, so publish's archive-* download picks the APK and
-  # AAB up. A dry run also builds the same app under a side id (dev.backplane.mobile.rel, artifact android-sideid, never published), which installs beside a phone's own app.
-  android:
-    if: ${{ !inputs.platforms || inputs.platforms == 'all' }}
-    name: build android
-    runs-on: ubuntu-latest
-    env:
-      CERT_SHA256: ef21acdb7d2de02106c29caf35eb73e704a152960e8113c8149eca1c305e906e   # CN=Backplane, O=Backplane: what 0.14.1's APK was signed with
-      KEYSTORE_B64: ${{ secrets.BACKPLANE_ANDROID_KEYSTORE_BASE64 }}
-      KEYSTORE_PASSWORD: ${{ secrets.BACKPLANE_ANDROID_KEYSTORE_PASSWORD }}
-      KEY_ALIAS: ${{ secrets.BACKPLANE_ANDROID_KEY_ALIAS }}
-      KEY_PASSWORD: ${{ secrets.BACKPLANE_ANDROID_KEY_PASSWORD }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
-        with:
-          distribution: temurin
-          java-version: '17'
-      # Gradle itself, without depending on GitHub: services.gradle.org redirects to github.com/gradle/gradle-distributions, which answered 504 for hours
-      # (2026-11-08, dry run 42469337937). The zip is cached between runs, fetched with retries from Gradle and then from mirrors, and used only if its
-      # sha256 is the one pinned in gradle-wrapper.properties (distributionSha256Sum), so a mirror cannot hand over anything else. The build runs it directly.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/bp-gradle-dist
-          key: gradle-dist-${{ hashFiles('mobile/android/gradle/wrapper/gradle-wrapper.properties') }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/caches/jars-9
-          key: gradle-deps-${{ hashFiles('mobile/android/**/*.gradle.kts', 'mobile/android/gradle/libs.versions.toml', 'mobile/android/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: gradle-deps-
-      - name: gradle distribution (cached, retried, mirrored, sha256-checked)
-        run: |
-          set -e
-          props=mobile/android/gradle/wrapper/gradle-wrapper.properties
-          want=$(sed -n 's/^distributionSha256Sum=//p' $props); url=$(sed -n 's/^distributionUrl=//p' $props | sed 's/\\:/:/g')
-          name=$(basename "$url"); ver=${name#gradle-}; ver=${ver%-bin.zip}
-          [ -n "$want" ] && [ -n "$ver" ] || { echo "::error::gradle-wrapper.properties needs distributionUrl and distributionSha256Sum"; exit 1; }
-          d=$HOME/.cache/bp-gradle-dist; mkdir -p "$d"; z=$d/$name
-          ok() { [ -f "$z" ] && [ "$(sha256sum "$z" | cut -d' ' -f1)" = "$want" ]; }
-          if ok; then echo "gradle $ver from the cache"; else
-            for u in "$url" "https://github.com/gradle/gradle-distributions/releases/download/v$ver/$name" \
-                     "https://mirrors.cloud.tencent.com/gradle/$name" "https://mirrors.aliyun.com/gradle/distributions/v$ver/$name" "https://mirrors.huaweicloud.com/gradle/$name"; do
-              for wait in 5 15 45; do
-                rm -f "$z.part"
-                if curl -fsSL --connect-timeout 20 --max-time 600 -o "$z.part" "$u" && [ "$(sha256sum "$z.part" | cut -d' ' -f1)" = "$want" ]; then mv "$z.part" "$z"; echo "gradle $ver from $u"; break 2; fi
-                echo "::warning::gradle $ver: $u failed or did not match the pinned sha256; again in ${wait}s"; sleep $wait
-              done
-            done
-            rm -f "$z.part"; ok || { echo "::error::no source served gradle $ver with sha256 $want"; exit 1; }
-          fi
-          unzip -q -o "$z" -d "$RUNNER_TEMP/gradle"
-          echo "GRADLE=$RUNNER_TEMP/gradle/gradle-$ver/bin/gradle" >> "$GITHUB_ENV"
-      - name: release inputs
-        run: |
-          set -e
-          [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ] || { echo "::error::the BACKPLANE_ANDROID_* signing secrets are not all set"; exit 1; }
-          umask 077; printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
-          # a counter above every earlier release (0.14.1 was 2026110401), as the date and hour
-          code=$(date -u +%Y%m%d%H); [ "$code" -gt 2026110401 ] || { echo "::error::version code $code is not above 0.14.1's"; exit 1; }
-          { echo "BACKPLANE_ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore"; echo "BACKPLANE_ANDROID_VERSION_NAME=${TAG#v}"; echo "BACKPLANE_ANDROID_VERSION_CODE=$code"; } >> "$GITHUB_ENV"
-          echo "version ${TAG#v} ($code)"
-      # Msg.kt is generated from i18n/*.msg; main often lands a new string without it, and the build refuses a stale one: made here from the catalog it ships
-      - name: the app's strings from the catalog
-        run: python3 scripts/i18n-android.py
-      - name: build (APK and AAB)
-        working-directory: mobile/android
-        run: '"$GRADLE" --no-daemon -q -Pbp.appId=dev.backplane.mobile -Pbp.scheme=backplane -Pbp.appName=Backplane :app:assembleRelease :app:bundleRelease'
-      - name: signed with the release key, or the job fails
-        run: |
-          set -e
-          apk=mobile/android/app/build/outputs/apk/release/app-release.apk; aab=mobile/android/app/build/outputs/bundle/release/app-release.aab
-          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          # every signer's certificate digest, the release key among them. apksigner's wording differs by build-tools version: "Signer #1 certificate SHA-256
-          # digest: X" (35) and "V2 Signer: certificate SHA-256 digest: X" (the runner's), so take the 64 hex digits after "certificate SHA-256 digest:"
-          "$bt/apksigner" verify --verbose --print-certs "$apk" > apk-certs.txt
-          a=$(sed -n 's/.*[Ss]igner.*certificate SHA-256 digest: \([0-9a-f]\{64\}\).*/\1/p' apk-certs.txt | sort -u | tr '\n' ' ')
-          b=$(keytool -printcert -jarfile "$aab" | sed -n 's/^[[:space:]]*SHA256: //p' | tr -d ':' | tr 'A-F' 'a-f' | sort -u | tr '\n' ' ')
-          echo "apk signers: $a"; echo "aab signers: $b"; grep -E '^Verified using|^Number of signers' apk-certs.txt || true
-          case " $a" in *" $CERT_SHA256 "*) ;; *) echo "::error::the APK is not signed with the release key ($CERT_SHA256)"; cat apk-certs.txt; exit 1;; esac
-          case " $b" in *" $CERT_SHA256 "*) ;; *) echo "::error::the AAB is not signed with the release key ($CERT_SHA256)"; exit 1;; esac
-          "$bt/aapt2" dump badging "$apk" | head -1
-          cp "$apk" "backplane-$TAG-android.apk"; cp "$aab" "backplane-$TAG-android.aab"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: archive-android
-          compression-level: 0  # the large inputs are compressed archives already
-          path: |
-            backplane-${{ env.TAG }}-android.apk
-            backplane-${{ env.TAG }}-android.aab
-          retention-days: 7
-      - name: the same build under a side id (dry run only)
-        if: github.event_name == 'workflow_dispatch'
-        working-directory: mobile/android
-        run: |
-          set -e
-          "$GRADLE" --no-daemon -q -Pbp.appId=dev.backplane.mobile.rel -Pbp.scheme=bprel -Pbp.appName="Backplane rel" :app:assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/backplane-$TAG-android-sideid.apk"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: github.event_name == 'workflow_dispatch'
-        with:
-          name: android-sideid
-          compression-level: 0  # the large inputs are compressed archives already
-          path: backplane-${{ env.TAG }}-android-sideid.apk
-          retention-days: 7
-      - name: forget the keystore
-        if: always()
-        run: rm -f "$RUNNER_TEMP/release.keystore"
-
   publish:
-    needs: [build, android]
-    # a tag publishes only with every job green; a dry run (workflow_dispatch) or nightly still publishes when android failed or was skipped (platforms=linux/linux-x64)
-    if: always() && needs.build.result == 'success' && (needs.android.result == 'success' || github.event_name == 'workflow_dispatch' || inputs.nightly)
+    # this fork builds no Android app
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -715,7 +592,7 @@ jobs:
           KEY: ${{ secrets.BACKPLANE_RELEASE_KEY }}
           KEY_ID: ${{ secrets.BACKPLANE_RELEASE_KEY_ID }}
         run: |
-          if [ -z "$KEY" ]; then echo "signed=false" >> $GITHUB_OUTPUT; echo "::warning::no BACKPLANE_RELEASE_KEY: nothing is published"; exit 0; fi
+          if [ -z "$KEY" ]; then echo "signed=false" >> $GITHUB_OUTPUT; echo "::notice::no BACKPLANE_RELEASE_KEY: the release is unsigned"; exit 0; fi
           umask 077; printf '%s\n' "$KEY" > k.pem
           openssl pkeyutl -sign -inkey k.pem -rawin -in manifest.json -out manifest.json.sig
           rm -f k.pem; printf '%s' "$KEY_ID" > manifest.json.keyid
@@ -773,6 +650,24 @@ jobs:
           fi
           # all three signed files, or the updater counts the release as half published and never offers it (update/run.rs SIGNED)
           gh release upload "$TAG" manifest.json manifest.json.sig manifest.json.keyid
+          gh release edit "$TAG" --draft=false
+      - name: publish unsigned (this fork; tags only)
+        if: github.event_name == 'push' && !inputs.nightly && steps.sign.outputs.signed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          files=(install.sh)
+          for f in linux-x64-native.tar.gz linux-arm64-native.tar.gz darwin-arm64-native.tar.gz windows-x64-native.zip; do
+            [ -f "backplane-$TAG-$f" ] || { echo "::error::backplane-$TAG-$f is missing"; exit 1; }
+            files+=("backplane-$TAG-$f")
+          done
+          pre=(); case "$TAG" in *-*) pre=(--prerelease);; esac
+          # a draft until every file is up; a rerun fills the same release
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" "${pre[@]}" --verify-tag --draft --title "Backplane $TAG (fork build)" \
+            --notes "Unofficial, unsigned build of ${GITHUB_SHA:0:10} from $GH_REPO. Official releases: https://github.com/BackplaneWorks/Backplane/releases"
+          gh release upload "$TAG" --clobber "${files[@]}"
           gh release edit "$TAG" --draft=false
       - name: publish the nightly (signed only; its signed files under their nightly names, uploaded last)
         if: inputs.nightly && steps.sign.outputs.signed == 'true'
@@ -845,7 +740,7 @@ jobs:
           set -o pipefail
           RC_DIR=$RUNNER_TEMP UPD_DIR=$RUNNER_TEMP bash test/update/install-e2e.sh first rel broken | tee update.txt
       - name: the way from 0.14
-        if: always() && (matrix.target == 'linux-x64' || matrix.target == 'darwin-arm64')
+        if: always() && github.repository == 'BackplaneWorks/Backplane' && (matrix.target == 'linux-x64' || matrix.target == 'darwin-arm64')   # needs its v0.14.1 release
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           set -o pipefail
