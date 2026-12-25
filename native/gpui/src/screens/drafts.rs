@@ -1,0 +1,215 @@
+//! Drafts per thread survive a restart: one small JSON file (0600; drafts can hold pasted secrets) beside the
+//! token. Pure load/save plus one background writer that debounces keystrokes and flushes on request.
+use super::attach::raw_id;
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::mpsc, time::Duration};
+
+pub const MAX_BYTES: usize = 256 * 1024;
+const MAX_ONE: usize = 64 * 1024;
+const MAX_FILE: u64 = 2 * MAX_BYTES as u64;
+const DEBOUNCE: Duration = Duration::from_millis(400);
+
+/// Bounded: a file over the limit, or a draft over one limit, is ignored rather than loaded.
+pub fn load(path: &Path) -> HashMap<String, String> {
+    if std::fs::metadata(path).map_or(true, |m| m.len() > MAX_FILE) { return HashMap::new(); }
+    let m: HashMap<String, String> = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    normalize(m.into_iter().filter(|(k, v)| !k.is_empty() && v.len() <= MAX_ONE).collect())
+}
+
+/// Drafts saved before the client always used the thread's own id carry `<hub>|<id>` keys as well: strip them. When both forms hold a draft the
+/// longer is kept (a draft being typed grows; the file has no times to say which was last), ties go to the plain key.
+pub fn normalize(m: HashMap<String, String>) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    // qualified keys first, plain ones after: a plain key wins a tie (`>=`), the longer text wins otherwise
+    let mut keys: Vec<&String> = m.keys().collect(); keys.sort_by_key(|k| (!k.contains('|'), (*k).clone()));
+    for k in keys {
+        let (r, v) = (raw_id(k).to_string(), m[k].clone());
+        if out.get(&r).map_or(true, |old| v.len() >= old.len()) { out.insert(r, v); }
+    }
+    out
+}
+
+/// Switching threads: the draft in the box is saved under the thread being left (by its own id) and the target's draft is returned.
+/// What the box holds for the thread being left: the box's text, or over a project's page (`page_open`) that thread's own saved draft (the
+/// box held the page's text, which is no draft of it: it came back as that thread's draft after a page's Send).
+pub fn leaving(map: &HashMap<String, String>, old: &str, box_now: &str, page_open: bool) -> String {
+    if page_open { map.get(raw_id(old)).cloned().unwrap_or_default() } else { box_now.to_string() }
+}
+pub fn switch(map: &mut HashMap<String, String>, old: &str, new: &str, current: &str) -> String {
+    let o = raw_id(old);
+    if !o.is_empty() { if current.trim().is_empty() { map.remove(o); } else { map.insert(o.to_string(), current.to_string()); } }
+    map.get(raw_id(new)).cloned().unwrap_or_default()
+}
+
+/// A hub picture named `selected` as the active thread (startup, or a hub-driven switch such as opening a bot):
+/// returns `Some(next_box_text)` when the composer box must be updated, or `None` when it stays as is.
+pub fn on_picture(map: &mut HashMap<String, String>, prev: &str, selected: &str, box_now: &str, page_open: bool) -> Option<String> {
+    let new = raw_id(selected);
+    if new.is_empty() { return None; }
+    let old = raw_id(prev);
+    if old.is_empty() {
+        if box_now.is_empty() { return map.get(new).cloned().filter(|d| !d.is_empty()); }
+        return None;
+    }
+    if old == new || page_open { return None; }
+    Some(switch(map, old, new, box_now))
+}
+
+/// Which drafts are kept: not blank, none over MAX_ONE, and in key order while the total stays within MAX_BYTES.
+pub fn kept(drafts: &HashMap<String, String>) -> Vec<(&String, &String)> {
+    let mut all: Vec<_> = drafts.iter().filter(|(k, v)| !k.is_empty() && !v.trim().is_empty() && v.len() <= MAX_ONE).collect();
+    all.sort();
+    let mut total = 0usize;
+    all.into_iter().filter(|(_, v)| if total + v.len() <= MAX_BYTES { total += v.len(); true } else { false }).collect()
+}
+
+/// Write through a temp file (mode 0600) so a crash never leaves half a file.
+pub fn save(path: &Path, drafts: &HashMap<String, String>) {
+    let map: HashMap<_, _> = kept(drafts).into_iter().collect();
+    let Ok(text) = serde_json::to_string(&map) else { return };
+    let tmp = path.with_extension("tmp");
+    let ok = {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new(); o.write(true).create(true).truncate(true);
+        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
+        o.open(&tmp).and_then(|mut f| f.write_all(text.as_bytes())).is_ok() && crate::plat::make_private(&tmp).is_ok()
+    };
+    if ok { let _ = std::fs::rename(tmp, path); }
+}
+
+enum Msg { Set(String, String), Flush(mpsc::Sender<()>), Retarget(PathBuf, HashMap<String, String>, mpsc::Sender<()>) }
+
+/// One background writer: `set` is cheap, the file is written after DEBOUNCE of quiet, `flush` writes now.
+pub struct Writer { tx: mpsc::Sender<Msg> }
+impl Writer {
+    pub fn start(mut path: PathBuf, initial: HashMap<String, String>) -> Self {
+        let (tx, rx) = mpsc::channel::<Msg>();
+        std::thread::spawn(move || {
+            let mut map = initial; let mut dirty = false;
+            loop {
+                match rx.recv_timeout(DEBOUNCE) {
+                    Ok(Msg::Set(k, v)) => { if v.is_empty() { map.remove(&k); } else { map.insert(k, v); } dirty = true; }
+                    Ok(Msg::Flush(ack)) => { if dirty { save(&path, &map); dirty = false; } let _ = ack.send(()); }
+                    Ok(Msg::Retarget(next_path, next_map, ack)) => {
+                        if dirty { save(&path, &map); dirty = false; }
+                        path = next_path; map = next_map;
+                        let _ = ack.send(());
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => { if dirty { save(&path, &map); dirty = false; } }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => { if dirty { save(&path, &map); } return; }
+                }
+            }
+        });
+        Self { tx }
+    }
+    pub fn set(&self, thread: &str, text: &str) { let _ = self.tx.send(Msg::Set(thread.to_string(), text.to_string())); }
+    /// Write what is pending now, without waiting.
+    pub fn kick(&self) { let (a, _r) = mpsc::channel(); let _ = self.tx.send(Msg::Flush(a)); }
+    /// Block (up to a second) until everything sent so far is on disk.
+    pub fn flush(&self) { let (a, r) = mpsc::channel(); if self.tx.send(Msg::Flush(a)).is_ok() { let _ = r.recv_timeout(Duration::from_secs(1)); } }
+    /// Switch to another hub's drafts file (flushing the current hub's pending writes first).
+    pub fn retarget(&self, next_path: PathBuf, next_map: HashMap<String, String>) {
+        let (a, r) = mpsc::channel();
+        if self.tx.send(Msg::Retarget(next_path, next_map, a)).is_ok() { let _ = r.recv_timeout(Duration::from_secs(1)); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test] fn a_project_pages_text_is_no_draft_of_the_thread_under_it() {
+        let mut m = HashMap::new(); m.insert("t1".to_string(), "half a thought".to_string());
+        assert_eq!(leaving(&m, "h|t1", "page send check one", true), "half a thought", "the page's text is not the thread's");
+        assert_eq!(leaving(&m, "h|t1", "typed here", false), "typed here", "the thread's own box");
+        assert_eq!(leaving(&m, "t2", "page text", true), "", "a thread with no draft keeps none");
+        let cur = leaving(&m, "t1", "page send check one", true); let shown = switch(&mut m, "t1", "t9", &cur);
+        assert_eq!((m.get("t1").map(String::as_str), shown.as_str()), (Some("half a thought"), ""));
+    }
+    use super::*;
+    fn dir(n: &str) -> crate::tmp::TempDir { crate::tmp::dir(&format!("gpui-drafts-{n}")) }
+    #[test] fn drafts_round_trip_and_blank_ones_are_dropped() {
+        let d = dir("rt"); let f = d.join("drafts.json");
+        let mut m = HashMap::new(); m.insert("t1".to_string(), "line one\nline two 😀".to_string()); m.insert("t2".into(), "  \n".into()); m.insert("".into(), "x".into());
+        save(&f, &m);
+        let back = load(&f);
+        assert_eq!(back.len(), 1); assert_eq!(back["t1"], "line one\nline two 😀");
+        assert!(load(&d.join("none.json")).is_empty());
+    }
+    #[test] fn a_draft_survives_a_switch_away_and_back_after_a_hub_set_selection() {
+        // the selection was set by the hub's picture, in its qualified form; the person types, switches to t2 and back
+        let mut map = HashMap::new();
+        let back_at_t2 = switch(&mut map, "127.0.0.1:3834|t1", "t2", "hello world"); assert_eq!(back_at_t2, "");
+        let back_at_t1 = switch(&mut map, "t2", "127.0.0.1:3834|t1", ""); assert_eq!(back_at_t1, "hello world", "the draft written under the qualified form must come back");
+        assert!(!map.contains_key("127.0.0.1:3834|t1"), "one form only"); assert_eq!(map["t1"], "hello world");
+        // a cleared box forgets the draft
+        let _ = switch(&mut map, "t1", "t2", "  "); assert!(!map.contains_key("t1"));
+    }
+    #[test] fn saved_drafts_under_qualified_keys_are_not_lost_on_load() {
+        let mut m = HashMap::new();
+        m.insert("h:1|t1".to_string(), "typed under the hub id".to_string()); m.insert("t2".into(), "plain".into());
+        m.insert("t3".to_string(), "short".to_string()); m.insert("h:1|t3".to_string(), "the longer one is kept".to_string());
+        let n = normalize(m);
+        assert_eq!(n["t1"], "typed under the hub id"); assert_eq!(n["t2"], "plain"); assert_eq!(n["t3"], "the longer one is kept"); assert!(n.keys().all(|k| !k.contains('|')));
+        let mut tie = HashMap::new(); tie.insert("h|x".to_string(), "aaaa".to_string()); tie.insert("x".to_string(), "bbbb".to_string()); assert_eq!(normalize(tie)["x"], "bbbb", "a tie goes to the plain key");
+    }
+    #[test] fn one_huge_draft_does_not_drop_the_others() {
+        let mut m = HashMap::new(); m.insert("a".to_string(), "x".repeat(MAX_ONE + 1)); m.insert("b".into(), "ok".into()); m.insert("c".into(), "y".repeat(MAX_ONE));
+        for i in 0..6 { m.insert(format!("d{i}"), "z".repeat(MAX_ONE)); }
+        let k = kept(&m);
+        assert!(k.iter().all(|(_, v)| v.len() <= MAX_ONE)); assert!(k.iter().any(|(k, _)| *k == "b"));
+        assert!(k.iter().map(|(_, v)| v.len()).sum::<usize>() <= MAX_BYTES);
+    }
+    #[test] fn the_file_is_private_and_load_is_bounded() {
+        let d = dir("perm"); let f = d.join("drafts.json");
+        let mut m = HashMap::new(); m.insert("t".to_string(), "secret".to_string()); save(&f, &m);
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600); }
+        std::fs::write(&f, vec![b' '; MAX_FILE as usize + 10]).unwrap(); assert!(load(&f).is_empty());
+    }
+    #[test] fn the_writer_debounces_and_flushes() {
+        let d = dir("w"); let f = d.join("drafts.json");
+        let w = Writer::start(f.clone(), HashMap::new());
+        for i in 0..50 { w.set("t1", &format!("draft {i}")); }
+        assert!(!f.exists(), "written before the debounce");
+        w.flush(); assert_eq!(load(&f)["t1"], "draft 49");
+        w.set("t1", ""); w.flush(); assert!(load(&f).is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+    #[test] fn retarget_flushes_old_hub_and_writes_new_hub_separately() {
+        let d = dir("retarget");
+        let fa = d.join("hub-a.gpui-drafts.json");
+        let fb = d.join("hub-b.gpui-drafts.json");
+        let w = Writer::start(fa.clone(), HashMap::new());
+        w.set("tA", "draft on hub A");
+        w.retarget(fb.clone(), HashMap::new());
+        assert_eq!(load(&fa).get("tA").map(String::as_str), Some("draft on hub A"), "old hub flushed before retarget");
+        w.set("tB", "draft on hub B");
+        w.flush();
+        assert_eq!(load(&fa).get("tB"), None, "hub B draft never leaks into hub A file");
+        assert_eq!(load(&fb).get("tB").map(String::as_str), Some("draft on hub B"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+    #[test] fn switching_between_bots_via_picture_isolates_and_preserves_drafts() {
+        let mut map = HashMap::new();
+        // Startup on Bub with no saved draft leaves box alone
+        assert_eq!(on_picture(&mut map, "", "bot-bub", "", false), None);
+        // Same-bot picture while typing leaves box alone
+        assert_eq!(on_picture(&mut map, "bot-bub", "bot-bub", "draft for bub", false), None);
+        // Bub -> Investor-Buddy: saves Bub's draft, gives Investor-Buddy a clean empty box
+        assert_eq!(on_picture(&mut map, "bot-bub", "bot-investor", "draft for bub", false), Some(String::new()));
+        assert_eq!(map.get("bot-bub").map(String::as_str), Some("draft for bub"));
+        assert_eq!(map.get("bot-investor"), None);
+        // Investor-Buddy -> Email-Whipper: saves Investor-Buddy's draft, gives Email-Whipper empty box
+        assert_eq!(on_picture(&mut map, "bot-investor", "bot-email", "check Q4 deck", false), Some(String::new()));
+        assert_eq!(map.get("bot-investor").map(String::as_str), Some("check Q4 deck"));
+        // Email-Whipper (left empty) -> Bub: restores Bub's draft without leaking into Email-Whipper
+        assert_eq!(on_picture(&mut map, "bot-email", "bot-bub", "   ", false), Some("draft for bub".to_string()));
+        assert_eq!(map.get("bot-email"), None);
+        // Bub -> Investor-Buddy (qualified hub id): restores Investor-Buddy's draft
+        assert_eq!(on_picture(&mut map, "bot-bub", "127.0.0.1:3834|bot-investor", "draft for bub v2", false), Some("check Q4 deck".to_string()));
+        assert_eq!(map.get("bot-bub").map(String::as_str), Some("draft for bub v2"));
+        // Project page open: background picture never clobbers the project page's box or saves page text as bot draft
+        assert_eq!(on_picture(&mut map, "bot-investor", "bot-email", "project page text", true), None);
+        assert_eq!(map.get("bot-investor").map(String::as_str), Some("check Q4 deck"));
+        // Startup with saved draft restores it only when box is empty
+        assert_eq!(on_picture(&mut map, "", "bot-bub", "", false), Some("draft for bub v2".to_string()));
+        assert_eq!(on_picture(&mut map, "", "bot-bub", "already typing", false), None);
+    }
+}

@@ -1,0 +1,184 @@
+// Pure coordinate mapping and input-serialization helpers for the web Browser pane.
+// Mirrors mobile/ios/Backplane/DataViewer.swift (0..1000 click mapping on object-fit:contain
+// frame + scroll scaling + serialized op queue).
+
+export interface ImageBox {
+  /** Bounding client rect of the <img> element */
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  /** Natural pixel dimensions of the loaded screen.jpg */
+  naturalWidth: number;
+  naturalHeight: number;
+}
+
+/**
+ * Map a pointer event (clientX, clientY) over an `object-fit: contain` (aligned top-center
+ * or center) image into the hub's 0..1000 page coordinates. Returns null if natural size is 0
+ * or the click lands outside the rendered image bounds.
+ */
+export function mapClickToPageCoords(
+  clientX: number,
+  clientY: number,
+  box: ImageBox,
+  alignTop = true
+): { x: number; y: number } | null {
+  if (box.width <= 0 || box.height <= 0 || box.naturalWidth <= 0 || box.naturalHeight <= 0) {
+    return null;
+  }
+  const scale = Math.min(box.width / box.naturalWidth, box.height / box.naturalHeight);
+  const w = box.naturalWidth * scale;
+  const h = box.naturalHeight * scale;
+  const x0 = box.left + (box.width - w) / 2;
+  const y0 = alignTop ? box.top : box.top + (box.height - h) / 2;
+  const rx = (clientX - x0) / w;
+  const ry = (clientY - y0) / h;
+  if (rx < 0 || rx > 1 || ry < 0 || ry > 1) return null;
+  return {
+    x: Math.max(0, Math.min(1000, Math.round(rx * 1000))),
+    y: Math.max(0, Math.min(1000, Math.round(ry * 1000))),
+  };
+}
+
+/** Allowed toolbar commands per hub webpolicy.rs (PR #1433). */
+export type BrowserToolbarCommand = "back" | "forward" | "reload";
+
+/** Quick key buttons matching mobile/ios/Backplane/BrowserInput. */
+export const BROWSER_KEY_BUTTONS: ReadonlyArray<readonly [label: string, key: string]> = [
+  ["Enter", "Enter"],
+  ["Tab", "Tab"],
+  ["Bksp", "Backspace"],
+  ["Esc", "Escape"],
+  ["↑", "ArrowUp"],
+  ["↓", "ArrowDown"],
+  ["←", "ArrowLeft"],
+  ["→", "ArrowRight"],
+];
+
+/**
+ * Normalize a user-entered URL for `browser {op:"navigate", url}`.
+ * Matches host `cef_url`: keeps http(s) and about:blank, prepends http:// for localhost/loopback/host:port,
+ * prepends https:// for bare hosts, and rejects unsafe schemes (javascript:, file:, data:).
+ */
+export function normalizeBrowserUrl(raw: string): string {
+  const s = raw.trim();
+  if (!s) return "";
+  const lower = s.toLowerCase();
+  if (lower.startsWith("http://") || lower.startsWith("https://") || lower === "about:blank") {
+    return s;
+  }
+  const auth = s.split("/")[0] ?? "";
+  const host = auth.split(":")[0]?.toLowerCase() ?? "";
+  const isLocal =
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    s.startsWith("127.") ||
+    s.startsWith("[::1]") ||
+    host === "0.0.0.0";
+  const portPart = auth.includes(":") ? auth.slice(auth.indexOf(":") + 1) : "";
+  const hasHostPort = portPart.length > 0 && /^\d+$/.test(portPart);
+  if (s.includes(" ") || (s.includes(":") && !isLocal && !hasHostPort)) {
+    return "";
+  }
+  return `${isLocal || hasHostPort ? "http://" : "https://"}${s}`;
+}
+
+export interface BrowserTabItem {
+  id: string;
+  title: string;
+  url: string;
+  active: boolean;
+}
+
+export function parseBrowserTabs(raw: string): { url: string; tabs: BrowserTabItem[] } {
+  if (!raw) return { url: "", tabs: [] };
+  try {
+    const v = JSON.parse(raw) as {
+      url?: unknown;
+      tabs?: Array<{ id?: unknown; title?: unknown; url?: unknown; active?: unknown }>;
+    };
+    const tabs: BrowserTabItem[] = Array.isArray(v.tabs)
+      ? v.tabs.map((t) => ({
+          id: typeof t.id === "string" ? t.id : "",
+          title: typeof t.title === "string" ? t.title : "",
+          url: typeof t.url === "string" ? t.url : "",
+          active: t.active === true,
+        }))
+      : [];
+    const activeUrl = tabs.find((t) => t.active)?.url ?? "";
+    const url = typeof v.url === "string" && v.url ? v.url : activeUrl;
+    return { url, tabs };
+  } catch {
+    return { url: "", tabs: [] };
+  }
+}
+
+export function mapKeyToBrowserOp(e: {
+  key: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+}): { op: "type"; text: string } | { op: "press"; key: string } | null {
+  const mod = Boolean(e.ctrlKey || e.metaKey);
+  if (mod && !e.altKey) {
+    const k = e.key.toLowerCase();
+    if (k === "a") return { op: "press", key: "ControlOrMeta+a" };
+    if (k === "c") return { op: "press", key: "ControlOrMeta+c" };
+    if (k === "x") return { op: "press", key: "ControlOrMeta+x" };
+    if (k === "z") return { op: "press", key: e.shiftKey ? "Shift+ControlOrMeta+z" : "ControlOrMeta+z" };
+    if (k === "y") return { op: "press", key: "ControlOrMeta+y" };
+    return null;
+  }
+  const named = new Set([
+    "Enter",
+    "Backspace",
+    "Tab",
+    "Escape",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Delete",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+  ]);
+  if (named.has(e.key)) return { op: "press", key: e.key };
+  if (!mod && !e.altKey && e.key.length === 1) {
+    return { op: "type", text: e.key };
+  }
+  return null;
+}
+
+/**
+ * Serialized async queue matching iOS `DataBrowserTab.run`: ensures browser RPCs
+ * (takeover, click, type, press, scroll, navigate, toolbar, handback) execute strictly
+ * in send order.
+ */
+export class SerialQueue {
+  private tail: Promise<void> = Promise.resolve();
+
+  enqueue(fn: () => Promise<void>): Promise<void> {
+    const next = this.tail.then(fn, fn);
+    this.tail = next.catch(() => {});
+    return next;
+  }
+}
+
+/** The read-only address label. Editing always uses the exact URL from the hub. */
+export function browserAddress(value: string): [string, string] {
+  const match = /^(https?:\/\/)([^/?#]+)(.*)$/.exec(value);
+  if (!match) return [value, ""];
+  const authority = match[2]!;
+  const host = authority.slice(authority.lastIndexOf("@") + 1);
+  if (!host) return [value, ""];
+  return [(match[1] === "http://" ? "http://" : "") + host, match[3]!];
+}
+
+/** Preserve explicit disclosure across title/URL updates. A change in tab count resets it. */
+export function browserTabsOpen(previous: number, next: number, open: boolean): boolean {
+  return next === previous ? open : next > 1;
+}

@@ -1,0 +1,80 @@
+# Setup's installs, proven on a real Windows runner: Backplane KiCad through the hub's own kicad.install path (the real download, the pinned digest and the
+# release's SHA256SUMS, unpacked under a user folder with a space in its name) ending in kicad.status ok; Claude Code and Codex through setup's own
+# installers, each answering --version; and the onboarding presenter tests. Its own file, so it does not collide with ci.yml (the ci-matrix branch edits that).
+name: windows-install
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths: ['native/host/src/kicad/install.rs', 'native/host/src/settings/tools_install.rs', 'native/host/src/present/onboard.rs', 'native/host/src/kicad/ipc.rs', '.github/workflows/windows-install.yml']
+  push:
+    branches: [main]
+    paths: ['native/host/src/kicad/install.rs', 'native/host/src/settings/tools_install.rs', '.github/workflows/windows-install.yml']
+concurrency:
+  group: windows-install-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+permissions:
+  contents: read
+jobs:
+  windows-install:
+    if: github.event.action != 'closed'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    # non-blocking until it is green once on a real runner
+    continue-on-error: true
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native/host
+          shared-key: windows-install
+          save-if: ${{ github.ref == 'refs/heads/main' }}   # only main writes (branches read main's): the repo's 10 GB cache was evicting the release's (docs/release-retro-0.16.0.md)
+      - name: enable lld-link
+        shell: bash
+        run: |
+          lld=""
+          if command -v lld-link >/dev/null 2>&1; then
+            lld=$(command -v lld-link)
+          else
+            for d in "/c/Program Files/LLVM/bin" /c/Program\ Files/Microsoft\ Visual\ Studio/*/*/VC/Tools/Llvm/x64/bin; do
+              if [ -x "$d/lld-link.exe" ]; then
+                echo "$d" >> "$GITHUB_PATH"
+                lld="$d/lld-link.exe"
+                break
+              fi
+            done
+          fi
+          if [ -n "$lld" ]; then
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+            echo "Windows linker: lld-link ($lld)"
+          else
+            echo "Windows linker: lld-link not found; falling back to MSVC link.exe"
+          fi
+      - name: onboarding presenter tests
+        working-directory: native/host
+        shell: bash
+        run: cargo test --locked onboard -- --test-threads=1
+      - name: install tool and path unit tests
+        working-directory: native/host
+        shell: bash
+        run: |
+          cargo test --locked -- kicad::install:: settings::tools_install:: kicad::ipc::tests::a_managed_runtime
+      - name: Backplane KiCad, the real install (status ok)
+        working-directory: native/host
+        shell: bash
+        run: cargo test --locked real_kicad_install_ends_with_status_ok -- --ignored --nocapture --test-threads=1
+      - name: Claude Code and Codex, the real installs (--version runs)
+        working-directory: native/host
+        shell: bash
+        run: cargo test --locked real_agent_installs_answer_version -- --ignored --nocapture --test-threads=1
+      - name: the links a step shows are live
+        working-directory: native/host
+        shell: bash
+        run: cargo test --locked links_are_live -- --ignored --nocapture

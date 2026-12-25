@@ -1,0 +1,442 @@
+//! The thread, project and queue requests against a hub on a seeded log: the events appended, byte for byte what
+//! hub's `Change.encode` writes, and the reply. Each test names def it checks.
+use crate::{hub::{Cfg, Hub}, presenter::Canned};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+const SEED: &str = concat!(
+    "{\"$\":\"ProjectCreated\",\"id\":\"p1\",\"title\":\"proj\",\"root\":\"/work/proj\",\"at\":1}\n",
+    "{\"$\":\"ThreadCreated\",\"id\":\"t1\",\"project\":\"p1\",\"title\":\"One\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"\",\"provider\":\"claude\",\"model\":\"\",\"at\":2}\n",
+    "{\"$\":\"ThreadCreated\",\"id\":\"t2\",\"project\":\"p1\",\"title\":\"Two\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"/work/proj/.backplane/worktrees/w2\",\"provider\":\"claude\",\"model\":\"\",\"at\":3}\n",
+    "{\"$\":\"TurnQueued\",\"thread\":\"t1\",\"msg\":\"q1\",\"text\":\"first\",\"at\":4}\n",
+    "{\"$\":\"TurnQueued\",\"thread\":\"t1\",\"msg\":\"q2\",\"text\":\"second\",\"at\":4}\n",
+    "{\"$\":\"AskOpened\",\"id\":\"a1\",\"thread\":\"t1\",\"kind\":\"approval\",\"tool\":\"Bash\",\"detail\":\"ls\",\"options\":\"\",\"at\":5}\n",
+    "{\"$\":\"AskOpened\",\"id\":\"a2\",\"thread\":\"t1\",\"kind\":\"plan\",\"tool\":\"ExitPlanMode\",\"detail\":\"\",\"options\":\"\",\"at\":5}\n",
+    "{\"$\":\"WorkSet\",\"thread\":\"t1\",\"kind\":\"bg\",\"rows\":\"b1\\tx\",\"at\":5}\n",
+    "{\"$\":\"ThreadSnoozed\",\"id\":\"t1\",\"until\":99999999999,\"at\":5}\n");
+
+async fn hub(name: &str) -> crate::hub::TestHub {
+    let dir = crate::plat::tmp::dir(&format!("cmds-{name}"));
+    std::fs::write(dir.join("events.jsonl"), SEED).unwrap(); std::fs::write(dir.join("token"), "tok").unwrap();
+    let h = Hub::start(Cfg { home: dir.to_path_buf(), version: "0.14.0".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() }, Arc::new(Canned { reply: json!({}) })).await.unwrap();
+    rec(); super::worktree::SUPPRESS.store(true, std::sync::atomic::Ordering::Relaxed); // the worktree job reports on its own, later: tested by itself below
+    super::start(h.clone()); crate::hub::TestHub { hub: h, _tmp: dir }
+}
+/// the request, then the log lines it appended (the `at` stamp blanked) and the reply
+async fn ask(h: &Arc<Hub>, m: &str, p: Value) -> (Vec<Value>, Value) {
+    let n0 = h.store.len(); let (mut c, _) = h.connect(true);
+    let out = h.request(&mut c, &json!({"id":7,"m":m,"p":p})).await;
+    let ev = h.store.range(n0, h.store.len()).unwrap().iter().map(|l| { let mut v: Value = serde_json::from_str(l).unwrap(); if v.get("at").is_some() { v["at"] = json!(0) } v })
+        .collect();
+    (ev, out[0].clone())
+}
+fn ok() -> Value { json!({"t":"reply","id":7,"ok":true}) }
+
+// Archive is Settle (state/mod.rs): an older client's Archive settles the thread and logs no archive.
+// Retire (delete): the asks that wait on the process close (a plan stays), the bg rows clear
+#[tokio::test] async fn archive_settles_and_delete_closes_asks_and_clears_background_rows() {
+    let h = hub("archive").await;
+    let (e, r) = ask(&h, "thread.archive", json!({"thread":"t1"})).await; assert_eq!(r, ok());
+    assert_eq!(e[0], json!({"$":"ThreadSettled","id":"t1","manual":true,"at":0}));
+    assert!(!e.iter().any(|x| x["$"] == "ThreadArchived"), "{e:?}");
+    let (e, _) = ask(&h, "thread.delete", json!({"thread":"t1"})).await;
+    assert_eq!(e, vec![json!({"$":"ThreadDeleted","id":"t1","at":0}), json!({"$":"AskClosed","id":"a1","answer":"","at":0}),
+        json!({"$":"WorkSet","thread":"t1","kind":"watch","rows":"","at":0}),
+        json!({"$":"PendingChanged","thread":"t1","count":1,"at":0})], "Pend.fix: the plan ask stays open");
+    let (e, _) = ask(&h, "thread.delete", json!({"thread":"t2"})).await;
+    assert_eq!(e, vec![json!({"$":"ThreadDeleted","id":"t2","at":0}), json!({"$":"WorkSet","thread":"t2","kind":"watch","rows":"","at":0})]);
+}
+// Hub.thread_parent: same project, alive, no cycle
+#[tokio::test] async fn reparent_checks_the_ancestry() {
+    let h = hub("tree").await;
+    let (e, r) = ask(&h, "thread.reparent", json!({"thread":"t2","parent":"t1"})).await; assert_eq!(r, ok());
+    assert_eq!(e, vec![json!({"$":"ThreadParentSet","id":"t2","parent":"t1","at":0}), json!({"$":"SettingSet","key":"thread.tree.t1","value":"1","at":0})]);
+    // the ThreadParentSet is logged: a cycle is refused now
+    let (e, r) = ask(&h, "thread.reparent", json!({"thread":"t1","parent":"t2"})).await; assert!(e.is_empty()); assert!(r["error"].as_str().unwrap().starts_with("Parent must be a live conversation"));
+    let (e, r) = ask(&h, "thread.detach", json!({"thread":"t2"})).await; assert_eq!(r, ok()); assert_eq!(e, vec![json!({"$":"ThreadParentSet","id":"t2","parent":"","at":0})]);
+    let (_, r) = ask(&h, "thread.reparent", json!({"thread":"t2","parent":"ghost"})).await; assert_eq!(r["ok"], false);
+}
+// Hub.thread_create.*
+#[tokio::test] async fn thread_create_makes_a_thread_with_the_settings_defaults() {
+    let h = hub("create").await;
+    let (e, r) = ask(&h, "thread.create", json!({"project":"p1"})).await; assert_eq!(r["ok"], true); let th = r["thread"].as_str().unwrap().to_string(); assert!(th.starts_with('t'));
+    assert_eq!(e[0], json!({"$":"ThreadCreated","id":th,"project":"p1","title":"New thread","env":"worktree","branch":"","worktree":"","provider":"claude","model":"","at":0}));
+    let (e, _) = ask(&h, "thread.create", json!({"project":"p1","title":"Mine","env":"local","provider":"codex","model":"m"})).await;
+    assert_eq!(e[0]["env"], "local"); assert_eq!(e[0]["title"], "Mine"); assert_eq!(e[0]["provider"], "codex");
+    let (e, r) = ask(&h, "thread.create", json!({"project":"p1","parent":"t1"})).await; assert_eq!(r["ok"], true);
+    assert!(e.iter().any(|v| v["$"] == "ThreadParentSet" && v["parent"] == "t1") && e.iter().any(|v| v["key"] == "thread.tree.t1"));
+    let (e, r) = ask(&h, "thread.create", json!({"project":"p1","parent":"ghost"})).await; assert!(e.is_empty()); assert!(r["error"].as_str().unwrap().starts_with("Subthread parent"));
+    let key = "0123456789abcdef0123456789abcdef";
+    let (_, r) = ask(&h, "thread.create", json!({"project":"p1","creationKey":key})).await; assert_eq!(r["thread"], format!("improvement-{key}"));
+    let (e, r) = ask(&h, "thread.create", json!({"project":"p1","creationKey":key})).await; assert!(e.is_empty()); assert_eq!(r["thread"], format!("improvement-{key}"));
+    let (_, r) = ask(&h, "thread.create", json!({"project":"p1","creationKey":"short"})).await; assert_eq!(r["error"], "Choose an existing project and retry this request.");
+}
+
+async fn say(h: &Arc<Hub>, th: &str, role: &str, text: &str, n: u32) { h.commit(&json!({"$":"MessagePosted","thread":th,"msg":format!("m{n}"),"role":role,"text":text,"at":10})).await.unwrap(); }
+
+// Hub.modes: what the request leaves out stays; naming a model holds the old work (Config.hold)
+#[tokio::test] async fn modes_keep_what_is_left_out_and_a_model_choice_holds_waiting_work() {
+    let h = hub("modes").await;
+    let (e, r) = ask(&h, "thread.modes", json!({"thread":"t1","runtime":"auto","interaction":"plan","model":"opus"})).await; assert_eq!(r, ok());
+    assert_eq!(e, vec![json!({"$":"ModesSet","id":"t1","runtime":"auto","interaction":"plan","model":"opus","at":0}), json!({"$":"SettingSet","key":"thread.config.hold.t1","value":"on","at":0}),
+        json!({"$":"SettingSet","key":"account.failover.preference.t1","value":"","at":0}), json!({"$":"SettingSet","key":"fallback.intent.t1","value":"","at":0})]);
+    let (e, _) = ask(&h, "thread.modes", json!({"thread":"t1","runtime":"nonsense"})).await;
+    assert_eq!(e[0], json!({"$":"ModesSet","id":"t1","runtime":"full-access","interaction":"plan","model":"opus","at":0}));
+    let (e, r) = ask(&h, "thread.planonce", json!({"thread":"t1","on":true})).await; assert_eq!(r, ok());
+    assert!(e.iter().any(|x| x["$"] == "SettingSet" && x["key"] == "plan.once.t1" && x["value"] == "1"));
+    let (e, r) = ask(&h, "thread.modes", json!({"thread":"t1","interaction":"plan"})).await; assert_eq!(r, ok());
+    assert!(e.iter().any(|x| x["$"] == "SettingSet" && x["key"] == "plan.once.t1" && x["value"] == ""), "switching to always-plan clears plan.once");
+}
+// Hub.switch.as + Switch.changes: between turns only; the new provider gets what it missed
+#[tokio::test] async fn a_provider_switch_hands_over_what_the_new_one_missed() {
+    let h = hub("switch").await;
+    h.commit(&json!({"$":"TurnChanged","thread":"t2","state":"running","at":9})).await.unwrap();
+    let (e, r) = ask(&h, "thread.provider", json!({"thread":"t2","provider":"codex"})).await; assert!(e.is_empty()); assert_eq!(r["error"], "a provider changes between turns: stop this one first");
+    let (e, r) = ask(&h, "thread.provider", json!({"thread":"t1","provider":"claude"})).await; assert_eq!(r, ok()); assert_eq!(e.len(), 1, "the same provider only holds the old work: {e:?}"); // t1 waits (two queued messages): the hold
+    // the same provider naming a model and an effort (the picker pressed an agent, then a model, before the first came back): they are set, with the hold
+    let (e, r) = ask(&h, "thread.provider", json!({"thread":"t1","provider":"claude","model":"haiku","effort":"low"})).await; assert_eq!(r, ok());
+    assert_eq!(e.iter().map(|v| v["$"].as_str().unwrap()).collect::<Vec<_>>()[..2], ["ModesSet", "SettingSet"], "{e:?}"); assert_eq!(e[0]["model"], "haiku"); assert_eq!(e[1]["value"], "low");
+    let (e, _) = ask(&h, "thread.provider", json!({"thread":"t1","provider":"claude","model":"opus"})).await; assert_eq!(e.iter().filter(|v| v["$"] == "ModesSet").count(), 1);
+    say(&h, "t1", "user", "make a board", 1).await; say(&h, "t1", "assistant", "done", 2).await;
+    let (e, r) = ask(&h, "thread.provider", json!({"thread":"t1","provider":"grok","model":"grok-4.5","effort":"high"})).await; assert_eq!(r, ok());
+    assert_eq!(e[0]["$"], "ProviderSet"); assert_eq!(e[0]["provider"], "grok"); assert_eq!(e[0]["model"], "grok-4.5");
+    assert_eq!(e[1], json!({"$":"SettingSet","key":"effort.t1","value":"high","at":0}));
+    assert_eq!(e[2]["$"], "TurnQueued"); assert!(e[2]["msg"].as_str().unwrap().starts_with("handoff:switch:"));
+    let text = e[2]["text"].as_str().unwrap();
+    assert!(text.starts_with("[Backplane] This thread was worked on with claude until now; you (grok) take it over. Its conversation so far, oldest first:\n\nUser: make a board\n\nAssistant: done\n\n[End of the handed-over context."), "{text}");
+    let last = e.iter().find(|v| v["$"] == "ActivityLogged").unwrap(); assert_eq!(last["summary"], "Now on grok; it gets what it missed with the next message");
+    // State.switch.n: the provider left keeps how many entries it had seen, so going back hands over only what happened meanwhile (Backplane's own switch notes are not that)
+    say(&h, "t1", "assistant", "grok routed it", 3).await;
+    let (e, r) = ask(&h, "thread.provider", json!({"thread":"t1","provider":"claude"})).await; assert_eq!(r, ok());
+    let q = e.iter().find(|v| v["$"] == "TurnQueued").expect("the switch back hands over what claude missed");
+    let text = q["text"].as_str().unwrap();
+    assert!(text.starts_with("[Backplane] This thread went on with grok since you (claude) last took part. What happened meanwhile, oldest first:\n\nAssistant: grok routed it\n\n[End"), "{text}");
+    assert!(!text.contains("User: make a board"), "claude had seen the first two entries: {text}");
+    assert_eq!(e.iter().find(|v| v["$"] == "ActivityLogged").unwrap()["summary"], "Now on claude; it gets what it missed with the next message");
+    // nothing missed but the switch notes: no handoff and no suffix
+    let (e, _) = ask(&h, "thread.provider", json!({"thread":"t1","provider":"grok"})).await; assert!(!e.iter().any(|v| v["$"] == "TurnQueued"), "grok missed only the switch notes: {e:?}");
+    assert_eq!(e.iter().find(|v| v["$"] == "ActivityLogged").unwrap()["summary"], "Now on grok");
+}
+// Hub.fork / Hub.back: a fork records its source and carries the conversation as handed-over context
+#[tokio::test] async fn a_fork_carries_the_conversation_and_comes_back_into_its_source() {
+    let h = hub("fork").await;
+    say(&h, "t1", "user", "hello", 1).await;
+    let (e, r) = ask(&h, "thread.fork", json!({"thread":"t1"})).await; assert_eq!(r["ok"], true); let th = r["thread"].as_str().unwrap().to_string();
+    assert_eq!(e[0], json!({"$":"ThreadCreated","id":th,"project":"p1","title":"Fork: One","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":0}));
+    assert_eq!(e[1], json!({"$":"SettingSet","key":format!("account.thread.{th}.claude"),"value":"{\"id\":\"\",\"epoch\":0}","at":0}), "Accounts.created follows the thread");
+    assert_eq!(e[2], json!({"$":"ModesSet","id":th,"runtime":"full-access","interaction":"default","model":"","at":0}));
+    assert_eq!(e[3], json!({"$":"ThreadForked","id":th,"source":"t1","at":0}));
+    assert_eq!((e[4]["key"].as_str().unwrap(), e[5]["key"].as_str().unwrap()), (format!("account.thread.{th}.claude").as_str(), format!("account.thread.{th}.codex").as_str()));
+    assert_eq!(e[6]["msg"], "handoff:t1"); assert!(e[6]["text"].as_str().unwrap().contains("This thread is a fork of \"One\" (t1)") && e[6]["text"].as_str().unwrap().contains("User: hello"));
+    { let mut fo = super::fold::Fold::default(); fo.sync(&h.store).unwrap(); assert!(!fo.waiting(&th), "handed-over context alone does not wait for a turn"); assert_eq!(fo.forks[&th], "t1"); }
+    assert_eq!(e[7]["summary"], "Forked into \"Fork: One\""); assert_eq!(e[7]["thread"], "t1");
+    assert!(e[8]["summary"].as_str().unwrap().starts_with("working in the project folder with \"One\""));
+    let (e, r) = ask(&h, "thread.back", json!({"thread":th})).await; assert_eq!(r, ok());
+    assert_eq!(e[0]["thread"], "t1"); assert!(e[0]["msg"].as_str().unwrap().starts_with(&format!("handoff:back:{th}:")));
+    assert_eq!(e[1]["summary"], "The work of \"Fork: One\" goes with the next message"); assert_eq!(e[2]["thread"], th); assert_eq!(e[2]["summary"], "Brought back to \"One\"");
+    let (_, r) = ask(&h, "thread.back", json!({"thread":"t1"})).await; assert_eq!(r["error"], "this thread is not a fork");
+    let (_, r) = ask(&h, "thread.fork", json!({"thread":"ghost"})).await; assert_eq!(r["error"], "no such thread");
+}
+
+fn tmp(name: &str) -> crate::plat::tmp::TempDir { crate::plat::tmp::named(&format!("fs-{name}"), name) }
+// Hub.project_add: a project once, with a first thread; its folder again is refused; removed, it comes back
+#[tokio::test] async fn a_folder_becomes_a_project_once_and_a_removed_one_comes_back() {
+    let h = hub("padd").await; let d = tmp("proj");
+    let (e, r) = ask(&h, "project.create", json!({"path": format!("{}/", d.to_str().unwrap())})).await; // project.add itself is answered by hub.rs before the registry (the lead drops that line) assert_eq!(r["ok"], true); let th = r["thread"].as_str().unwrap().to_string();
+    assert_eq!(e[0]["$"], "ProjectCreated"); assert_eq!(e[0]["root"], d.to_str().unwrap()); assert_eq!(e[0]["title"], d.file_name().unwrap().to_str().unwrap());
+    assert_eq!(e[1]["$"], "ThreadCreated"); assert_eq!(e[1]["id"], r["thread"]); assert_eq!(e[1]["project"], e[0]["id"]);
+    let pid = e[0]["id"].as_str().unwrap().to_string();
+    let (e2, r) = ask(&h, "project.create", json!({"path": d.to_str().unwrap()})).await; assert!(e2.is_empty()); assert_eq!(r["ok"], false);
+    let (_, r) = ask(&h, "project.create", json!({"path": d.to_str().unwrap()})).await; assert_eq!(r["error"], format!("already a project: {}", d.display()));
+    ask(&h, "project.rename", json!({"project":pid,"title":"Amp board"})).await;
+    ask(&h, "project.remove", json!({"project":pid})).await;
+    let (e, r) = ask(&h, "project.create", json!({"path": d.to_str().unwrap()})).await; assert_eq!(r, ok()); assert_eq!(e[0]["id"], pid); assert_eq!(e.iter().filter(|v| v["$"] == "ThreadCreated").count(), 0);
+    assert_eq!(e[0]["title"], "Amp board", "it comes back with the name it had, not its folder's");
+    let (_, r) = ask(&h, "project.create", json!({"path": "  "})).await; assert_eq!(r["error"], "no folder given");
+    let (_, r) = ask(&h, "project.new", json!({"path": d.join("fresh").to_str().unwrap()})).await; assert_eq!(r["ok"], true); assert!(d.join("fresh").is_dir());
+    // a folder that is already there: project.new refuses and says why at the top of the reply; setup's `orAdd` adds it instead
+    let old = tmp("proj-there");
+    let (e, r) = ask(&h, "project.new", json!({"path": old.to_str().unwrap()})).await; assert!(e.is_empty()); assert_eq!(r["ok"], false); assert!(r["error"].as_str().unwrap_or("").starts_with("already exists"), "{r}");
+    let (e, r) = ask(&h, "project.new", json!({"path": old.to_str().unwrap(), "orAdd": true})).await; assert_eq!(r["ok"], true, "{r}"); assert_eq!(e[0]["$"], "ProjectCreated"); assert!(e[0]["root"].as_str().unwrap_or("").ends_with("proj-there"), "{e:?}");
+    let (_, r) = ask(&h, "project.new", json!({"path": d.join("fresh2").to_str().unwrap(), "orAdd": true})).await; assert_eq!(r["ok"], true); assert!(d.join("fresh2").is_dir(), "a new path is still made");
+    // a phone's (data/1) add: the project alone, its New thread screen makes the first thread
+    let p = tmp("proj-phone");
+    let (e, r) = ask(&h, "project.create", json!({"path": p.to_str().unwrap(), "starter": false})).await; assert_eq!(r["ok"], true, "{r}");
+    assert_eq!((e.len(), e[0]["$"].as_str()), (1, Some("ProjectCreated")), "{e:?}");
+}
+
+// /project (`project.new` with `empty`): a new folder is made, an empty one that is there is used, one that holds something is refused saying where;
+// `text` is the first thread's first message (no agent module here: the project stands, the reply says the message did not go)
+#[tokio::test] async fn slash_project_uses_an_empty_folder_and_refuses_a_full_one() {
+    let h = hub("pslash").await; let d = tmp("slash");
+    let (e, r) = ask(&h, "project.new", json!({"path": d.join("puck").to_str().unwrap(), "empty": true})).await; assert_eq!(r["ok"], true, "{r}"); assert!(d.join("puck").is_dir());
+    assert_eq!((e[0]["$"].as_str(), e[1]["$"].as_str()), (Some("ProjectCreated"), Some("ThreadCreated"))); assert!(r["thread"].is_string());
+    std::fs::create_dir_all(d.join("bare")).unwrap();
+    let (e, r) = ask(&h, "project.new", json!({"path": d.join("bare").to_str().unwrap(), "empty": true})).await; assert_eq!(r["ok"], true, "an empty folder is used: {r}"); assert_eq!(e[0]["$"], "ProjectCreated");
+    std::fs::create_dir_all(d.join("full")).unwrap(); std::fs::write(d.join("full/notes.txt"), "x").unwrap();
+    let (e, r) = ask(&h, "project.new", json!({"path": d.join("full").to_str().unwrap(), "empty": true})).await; assert!(e.is_empty()); assert_eq!(r["ok"], false);
+    assert!(r["error"].as_str().unwrap().contains("not empty"), "{r}"); assert!(r["result"]["exists"].as_str().unwrap().ends_with("/full"), "{r}");
+    std::fs::write(d.join("afile"), "x").unwrap();
+    let (_, r) = ask(&h, "project.new", json!({"path": d.join("afile").to_str().unwrap(), "empty": true})).await; assert_eq!(r["error"], format!("{} is there and is not a folder.", crate::plat::tmp::sl(d.join("afile").display().to_string())), "the folder as the person reads it (Windows: C:/..., never Git's sh's /tmp/...): {r}");
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let ro = d.join("ro"); std::fs::create_dir_all(&ro).unwrap(); std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(ro.join("probe"), "").is_err() { // not root
+            let (_, r) = ask(&h, "project.new", json!({"path": ro.join("x").to_str().unwrap(), "empty": true})).await; assert!(r["error"].as_str().unwrap().starts_with("No permission"), "{r}"); }
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let (_, r) = ask(&h, "project.new", json!({"path": d.join("withmsg").to_str().unwrap(), "empty": true, "text": "Build a sensor puck"})).await; assert_eq!(r["ok"], true, "{r}");
+    assert!(r["note"].as_str().unwrap_or("").contains("first message did not go"), "no agents here: {r}");
+}
+
+fn git_repo(name: &str) -> crate::plat::tmp::TempDir {
+    let d = tmp(name); let p = d.to_str().unwrap().to_string();
+    let g = |a: &[&str]| assert!(std::process::Command::new("git").args(a).current_dir(&p).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap().status.success());
+    g(&["init", "-q"]); std::fs::write(d.join("f"), "x").unwrap(); g(&["add", "."]); g(&["commit", "-qm", "x"]); d
+}
+/// The agents module as a recorder: (call, thread, text). One for the process (the seam is global), so each test asks about its own threads.
+struct Rec(std::sync::Mutex<Vec<(&'static str, String, String)>>, std::sync::Mutex<Option<Arc<Hub>>>);
+impl super::seam::Seam for Rec {
+    fn stop<'a>(&'a self, th: &'a str) -> crate::api::Fut<'a, ()> { Box::pin(async move { self.0.lock().unwrap().push(("stop", th.into(), String::new())) }) }
+    // agents' interrupt contract: a running turn ends as interrupted (TurnChanged), logged by the hub that holds the thread
+    fn interrupt<'a>(&'a self, th: &'a str) -> crate::api::Fut<'a, ()> { Box::pin(async move {
+        self.0.lock().unwrap().push(("interrupt", th.into(), String::new()));
+        let hub = interrupt_hubs().lock().unwrap().get(th).cloned(); if let Some(h) = hub { let _ = h.commit(&json!({"$":"TurnChanged","thread":th,"state":"interrupted","at":10})).await; } }) }
+    fn start_queued<'a>(&'a self, th: &'a str, text: &'a str) -> crate::api::Fut<'a, ()> { Box::pin(async move { self.0.lock().unwrap().push(("start_queued", th.into(), text.into())) }) }
+    fn steer<'a>(&'a self, th: &'a str, text: &'a str) -> crate::api::Fut<'a, ()> { Box::pin(async move { self.0.lock().unwrap().push(("steer", th.into(), text.into())) }) }
+    fn start_one<'a>(&'a self, th: &'a str, text: &'a str) -> crate::api::Fut<'a, ()> { Box::pin(async move { self.0.lock().unwrap().push(("start_one", th.into(), text.into())) }) }
+}
+fn interrupt_hubs() -> &'static std::sync::Mutex<std::collections::HashMap<String, Arc<Hub>>> { static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Arc<Hub>>>> = std::sync::OnceLock::new(); M.get_or_init(Default::default) }
+fn rec() -> &'static Arc<Rec> { static R: std::sync::OnceLock<Arc<Rec>> = std::sync::OnceLock::new(); R.get_or_init(|| { let r = Arc::new(Rec(Default::default(), Default::default())); super::seam::inject(Some(r.clone())); r }) }
+fn calls(th: &str) -> Vec<(&'static str, String)> { rec().0.lock().unwrap().iter().filter(|c| c.1 == th).map(|c| (c.0, c.2.clone())).collect() }
+async fn settled(h: &Arc<Hub>, n0: usize, want: usize) -> Vec<Value> {
+    // waits for the events the job owes (every caller's are due), up to 180 s: 5 s ran out in a land gate whose hub took 31 s just to start
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    while h.store.len() < n0 + want && std::time::Instant::now() < end { tokio::time::sleep(std::time::Duration::from_millis(40)).await }
+    h.store.range(n0, h.store.len()).unwrap().iter().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+// Copy.git.wt: on a copy of a log the job runs on "/": the thread is told at once that it uses the project folder, and git writes nothing
+#[tokio::test] async fn on_a_copy_the_worktree_job_skips_at_once_and_writes_no_git() {
+    let h = hub("wtcopy").await; let repo = git_repo("wtcopy-repo");
+    h.commit(&json!({"$":"ProjectCreated","id":"pr","title":"r","root":repo.to_str().unwrap(),"at":9})).await.unwrap();
+    h.commit(&json!({"$":"ThreadCreated","id":"tc","project":"pr","title":"x","env":"worktree","branch":"","worktree":"","provider":"claude","model":"","at":9})).await.unwrap();
+    let fold = Arc::new(tokio::sync::Mutex::new(super::fold::Fold::default()));
+    let n0 = h.store.len();
+    super::worktree::spawn_with(true, h.clone(), fold, "tc".into(), repo.to_str().unwrap().into(), "auto".into(), String::new(), "claude".into(), String::new(), Default::default());
+    let ev = settled(&h, n0, 2).await;
+    assert_eq!(ev[0]["$"], "ActivityLogged"); assert_eq!(ev[0]["summary"], "working in the project folder: not a git repository"); assert_eq!(ev[0]["kind"], "git"); assert_eq!(ev[0]["tone"], "info");
+    assert_eq!(ev[1]["$"], "WorktreeSkipped"); assert_eq!(ev[1]["id"], "tc");
+    assert!(!repo.join(".backplane").exists(), "no worktree was made"); assert!(!repo.join(".git/info/exclude").to_str().map_or(false, |p| std::fs::read_to_string(p).unwrap_or_default().contains(".backplane")));
+}
+// Hub.job.ready: the report lands, the waiting messages start through the agents seam, and a stale report (another provider now) does not start them
+#[tokio::test] async fn a_made_worktree_is_recorded_and_the_waiting_messages_start() {
+    let h = hub("wtreal").await; let repo = git_repo("wtreal-repo");
+    h.commit(&json!({"$":"ProjectCreated","id":"pr","title":"r","root":repo.to_str().unwrap(),"at":9})).await.unwrap();
+    for th in ["t11", "t22"] { h.commit(&json!({"$":"ThreadCreated","id":th,"project":"pr","title":"x","env":"worktree","branch":"","worktree":"","provider":"claude","model":"","at":9})).await.unwrap(); }
+    let fold = Arc::new(tokio::sync::Mutex::new(super::fold::Fold::default()));
+    for (m, x) in [("w1", "hello"), ("w2", "there")] { h.commit(&json!({"$":"TurnQueued","thread":"t11","msg":m,"text":x,"at":9})).await.unwrap(); }
+    h.commit(&json!({"$":"TurnQueued","thread":"t22","msg":"w3","text":"queued too","at":9})).await.unwrap();
+    let n0 = h.store.len();
+    super::worktree::spawn_with(false, h.clone(), fold.clone(), "t11".into(), repo.to_str().unwrap().into(), "auto".into(), String::new(), "claude".into(), String::new(), Default::default());
+    let ev = settled(&h, n0, 2).await;
+    assert_eq!(ev[0]["$"], "WorktreeSet", "{ev:?}"); assert!(ev[0]["worktree"].as_str().unwrap().contains("/.backplane/worktrees/backplane-"), "{}", ev[0]); assert!(std::path::Path::new(ev[0]["worktree"].as_str().unwrap()).is_dir());
+    assert_eq!(ev[1]["$"], "ActivityLogged"); assert!(ev[1]["summary"].as_str().unwrap().starts_with("worktree "));
+    assert_eq!(calls("t11"), vec![("start_queued", "hello\n\nthere".to_string())]);
+    // the thread changed provider while the job ran: the change is kept, nothing starts
+    let n1 = h.store.len();
+    h.commit(&json!({"$":"ProviderSet","id":"t22","provider":"codex","model":"","at":10})).await.unwrap();
+    super::worktree::spawn_with(false, h.clone(), fold, "t22".into(), repo.to_str().unwrap().into(), "auto".into(), String::new(), "claude".into(), String::new(), Default::default());
+    let ev = settled(&h, n1 + 1, 2).await; assert_eq!(ev[0]["$"], "WorktreeSet");
+    assert_eq!(calls("t22"), vec![], "a stale report starts nothing");
+}
+
+async fn mk(h: &Arc<Hub>, th: &str) { h.commit(&json!({"$":"ThreadCreated","id":th,"project":"p1","title":"x","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":9})).await.unwrap(); }
+async fn queue(h: &Arc<Hub>, th: &str, msg: &str, text: &str) { h.commit(&json!({"$":"TurnQueued","thread":th,"msg":msg,"text":text,"at":9})).await.unwrap(); }
+// Retire.archive / Switch.go: AgentStop every time (an idle process too), a running turn interrupted first
+#[tokio::test] async fn archive_delete_and_a_provider_switch_stop_the_agent_process() {
+    let h = hub("stops").await;
+    mk(&h, "s1").await; ask(&h, "thread.archive", json!({"thread":"s1"})).await; assert_eq!(calls("s1"), vec![("stop", String::new())]);
+    mk(&h, "s5").await; h.commit(&json!({"$":"TurnChanged","thread":"s5","state":"running","at":9})).await.unwrap();
+    ask(&h, "thread.delete", json!({"thread":"s5"})).await; assert_eq!(calls("s5"), vec![("interrupt", String::new()), ("stop", String::new())]);
+    mk(&h, "s6").await; ask(&h, "thread.provider", json!({"thread":"s6","provider":"codex"})).await; assert_eq!(calls("s6"), vec![("stop", String::new())]);
+    // a message waiting: Config.waits keeps the process (no AgentStop), as Switch.go
+    mk(&h, "s7").await; queue(&h, "s7", "w", "waiting").await; ask(&h, "thread.provider", json!({"thread":"s7","provider":"codex"})).await; assert_eq!(calls("s7"), vec![]);
+}
+
+// archive_running_stops: archiving a running thread ends its turn (the agents module logs the interrupt) and its process goes; thread.delete also closes its page
+struct Close(std::sync::Mutex<Vec<String>>);
+impl crate::api::RpcHandler for Arc<Close> {
+    fn methods(&self) -> &'static [&'static str] { &["browser.close"] }
+    fn call<'a>(&'a self, _h: &'a Arc<Hub>, _w: &'a crate::api::Caller, id: &'a Value, _m: &'a str, p: &'a Value) -> crate::api::Fut<'a, Vec<Value>> {
+        Box::pin(async move { self.0.lock().unwrap().push(p["thread"].as_str().unwrap_or("").into()); vec![json!({"t":"reply","id":id,"ok":true})] })
+    }
+}
+
+// Going back to the agent whose session the thread still holds resumes that session: nothing to hand over when the other agent did nothing,
+// and only what it did when it did (never Backplane's own "Now on ..." notes).
+#[tokio::test] async fn switching_back_to_the_agent_that_holds_the_session_resumes_it_with_no_handoff() {
+    let h = hub("back").await;
+    say(&h, "t2", "user", "make a board", 1).await; say(&h, "t2", "assistant", "done", 2).await;
+    h.commit(&json!({"$":"SessionSet","id":"t2","session":"S-claude","at":11})).await.unwrap();
+    let (e, r) = ask(&h, "thread.provider", json!({"thread":"t2","provider":"codex"})).await; assert_eq!(r, ok());
+    assert!(e.iter().any(|v| v["$"] == "TurnQueued"), "codex takes over and gets the conversation: {e:?}");
+    let (e, r) = ask(&h, "thread.provider", json!({"thread":"t2","provider":"claude"})).await; assert_eq!(r, ok());
+    assert!(!e.iter().any(|v| v["$"] == "TurnQueued"), "claude saw everything but the switch notes: no handoff: {e:?}");
+    assert_eq!(e.iter().find(|v| v["$"] == "ActivityLogged").unwrap()["summary"], "Now on claude");
+    let mut f = super::fold::Fold::default(); f.sync(&h.store).unwrap(); assert_eq!((f.threads["t2"].provider.as_str(), f.threads["t2"].session.as_str()), ("claude", "S-claude"), "its own session again");
+    // codex works on it; back on claude, claude gets codex's work and no switch notes
+    let (_, r) = ask(&h, "thread.provider", json!({"thread":"t2","provider":"codex"})).await; assert_eq!(r, ok());
+    say(&h, "t2", "assistant", "codex wired the clock", 3).await;
+    let (e, _) = ask(&h, "thread.provider", json!({"thread":"t2","provider":"claude"})).await;
+    let text = e.iter().find(|v| v["$"] == "TurnQueued").expect("claude gets what codex did")["text"].as_str().unwrap().to_string();
+    assert!(text.contains("Assistant: codex wired the clock") && !text.contains("Tool provider") && !text.contains("make a board"), "{text}");
+}
+
+// Home.start is atomic for the client: turn.start failing once leaves the thread, the retry delivers the message, a third try posts nothing
+struct Starter(std::sync::Mutex<u32>, std::sync::Mutex<Vec<String>>);
+impl crate::api::RpcHandler for Arc<Starter> {
+    fn methods(&self) -> &'static [&'static str] { &["turn.start"] }
+    fn call<'a>(&'a self, h: &'a Arc<Hub>, _w: &'a crate::api::Caller, id: &'a Value, _m: &'a str, p: &'a Value) -> crate::api::Fut<'a, Vec<Value>> {
+        Box::pin(async move {
+            let n = { let mut c = self.0.lock().unwrap(); *c += 1; *c };
+            if n == 1 { return vec![json!({"t":"reply","id":id,"ok":false,"error":"the agent is busy"})] }
+            self.1.lock().unwrap().push(p["text"].as_str().unwrap_or("").into());
+            h.commit(&json!({"$":"MessagePosted","thread":p["thread"],"msg":p["msg"],"role":"user","text":p["text"],"at":9})).await.unwrap();
+            vec![json!({"t":"reply","id":id,"ok":true})]
+        })
+    }
+}
+#[tokio::test] async fn project_start_survives_a_failed_first_delivery() {
+    let h = hub("homeatomic").await; let st = Arc::new(Starter(Default::default(), Default::default())); h.register_rpc(Arc::new(st.clone()));
+    let p = json!({"project":"p1","msg":"hm9","text":"Make it"});
+    let (e, r) = ask(&h, "project.start", p.clone()).await; assert_eq!(e[0]["$"], "ThreadCreated"); assert_eq!(r["ok"], false); assert_eq!(r["error"], "the agent is busy");
+    let (e, r) = ask(&h, "project.start", p.clone()).await; assert!(e.iter().all(|v| v["$"] != "ThreadCreated"), "the thread is not made twice"); assert_eq!(r["ok"], true); assert_eq!(r["thread"], "home-hm9");
+    assert_eq!(*st.1.lock().unwrap(), vec!["Make it".to_string()]);
+    let (_, r) = ask(&h, "project.start", p).await; assert_eq!(r["ok"], true); assert_eq!(st.1.lock().unwrap().len(), 1, "a message that arrived is not posted again");
+}
+
+// thread.create with a creation key may name a base (a local branch that must exist) and a branch; no key: the params are ignored; a missing base refuses
+#[tokio::test] async fn an_improvements_send_branches_from_the_named_local_base() {
+    let h = hub("base").await; let repo = git_repo("base-repo");
+    let g = |a: &[&str]| assert!(std::process::Command::new("git").args(a).current_dir(&repo).output().unwrap().status.success());
+    g(&["branch", "gpui"]);
+    h.commit(&json!({"$":"ProjectCreated","id":"pb","title":"r","root":repo.to_str().unwrap(),"at":9})).await.unwrap();
+    let key = "0123456789abcdef0123456789abcdef";
+    let (e, r) = ask(&h, "thread.create", json!({"project":"pb","creationKey":key,"base":"nope","branch":"x"})).await; assert!(e.is_empty(), "no thread for a missing base"); assert_eq!(r["error"], "base branch \"nope\" does not exist in this project");
+    let (e, r) = ask(&h, "thread.create", json!({"project":"pb","creationKey":key,"base":"-x"})).await; assert!(e.is_empty()); assert!(r["error"].as_str().unwrap().contains("not a local branch name"));
+    let (e, r) = ask(&h, "thread.create", json!({"project":"pb","creationKey":key,"base":"gpui","branch":"imp-ab12cd34"})).await; assert_eq!(r["ok"], true, "{r}"); assert_eq!(e[0]["$"], "ThreadCreated");
+    // the job: branches from gpui, named imp-ab12cd34, under .backplane/worktrees
+    let fold = Arc::new(tokio::sync::Mutex::new(super::fold::Fold::default()));
+    let n0 = h.store.len();
+    super::worktree::spawn_with(false, h.clone(), fold.clone(), "t77".into(), repo.to_str().unwrap().into(), "auto".into(), String::new(), "claude".into(), String::new(), super::worktree::Opts { base: "gpui".into(), branch: "imp-ab12cd34".into(), ..Default::default() });
+    h.commit(&json!({"$":"ThreadCreated","id":"t77","project":"pb","title":"x","env":"worktree","branch":"","worktree":"","provider":"claude","model":"","at":9})).await.unwrap();
+    let ev = settled(&h, n0 + 1, 2).await;
+    let set = ev.iter().find(|v| v["$"] == "WorktreeSet").unwrap_or_else(|| panic!("{ev:?}"));
+    assert_eq!(set["branch"], "imp-ab12cd34"); assert!(set["worktree"].as_str().unwrap().ends_with("/.backplane/worktrees/imp-ab12cd34"));
+    // a base that vanished after the check: an error note, and NO WorktreeSkipped (the thread must not fall back to the project folder)
+    let n1 = h.store.len();
+    super::worktree::spawn_with(false, h.clone(), fold, "t78".into(), repo.to_str().unwrap().into(), "auto".into(), String::new(), "claude".into(), String::new(), super::worktree::Opts { base: "gone".into(), branch: "b2".into(), ..Default::default() });
+    let ev = settled(&h, n1, 1).await; tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let ev2: Vec<Value> = h.store.range(n1, h.store.len()).unwrap().iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(ev.iter().chain(ev2.iter()).any(|v| v["$"] == "ActivityLogged" && v["tone"] == "error" && v["summary"].as_str().unwrap().contains("could not make the worktree from gone")));
+    assert!(!ev2.iter().any(|v| v["$"] == "WorktreeSkipped"));
+    // no creation key: base and branch are ignored (today's thread.create), and nothing is checked
+    let (e, r) = ask(&h, "thread.create", json!({"project":"pb","base":"nope","branch":"x"})).await; assert_eq!(r["ok"], true); assert_eq!(e[0]["$"], "ThreadCreated");
+}
+
+async fn ask_on(h: &Arc<Hub>, c: &mut crate::hub::Conn, m: &str, p: Value) -> (Vec<Value>, Value) {
+    let n0 = h.store.len(); let out = h.request(c, &json!({"id":7,"m":m,"p":p})).await;
+    let ev = h.store.range(n0, h.store.len()).unwrap().iter().map(|l| { let mut v: Value = serde_json::from_str(l).unwrap(); if v.get("at").is_some() { v["at"] = json!(0) } v }).collect();
+    (ev, out[0].clone())
+}
+#[tokio::test] async fn selecting_an_account_keeps_each_accounts_session_and_hands_over_what_it_missed() {
+    use crate::settings::accounts as ac;
+    let h = hub("acct-select").await;
+    let inv = json!({"version":1,"revision":1,"profiles":[{"id":"w","provider":"claude","state":"connected","epoch":3,"label":"Work"},{"id":"d","provider":"claude","state":"disconnected","epoch":1,"label":"Old"}],"error":""}).to_string();
+    h.commit(&json!({"$":"SettingSet","key":"accounts.inventory","value":inv,"at":1})).await.unwrap();
+    h.commit(&json!({"$":"SettingSet","key":"account.thread.t1.claude","value":ac::binding_show("", 0),"at":1})).await.unwrap();
+    h.commit(&json!({"$":"SessionSet","id":"t1","session":"sess-default","at":2})).await.unwrap();
+    say(&h, "t1", "user", "make a board", 1).await; say(&h, "t1", "assistant", "done", 2).await;
+    let sel = |profile: &str, epoch: u64, expected: String| json!({"thread":"t1","profile":profile,"epoch":epoch,"expected":expected});
+    let (e, r) = ask(&h, "accounts.select", sel("w", 3, ac::binding_show("", 0))).await;
+    assert_eq!(r["error"], ac::GATE, "only a client granted account access (e {e:?})");
+    let (mut c, _) = h.connect(true); crate::settings::accounts_hub::grant_client(&c.gen, c.client);
+    let (e, r) = ask_on(&h, &mut c, "accounts.select", sel("w", 3, ac::binding_show("w", 3))).await; assert_eq!(r["ok"], false, "a menu from before another selection: {e:?}");
+    let (_, r) = ask_on(&h, &mut c, "accounts.select", sel("d", 1, ac::binding_show("", 0))).await; assert_eq!(r["error"], ac::unavailable(&ac::profile(&inv, "d"), 1), "a disconnected profile");
+    let (_, r) = ask_on(&h, &mut c, "accounts.select", sel("w", 2, ac::binding_show("", 0))).await; assert_eq!(r["error"], ac::unavailable(&ac::profile(&inv, "w"), 2), "the sign-in changed");
+    let (e, r) = ask_on(&h, &mut c, "accounts.select", sel("w", 3, ac::binding_show("", 0))).await; assert_eq!(r, ok());
+    let set = |k: &str| e.iter().find(|v| v["$"] == "SettingSet" && v["key"] == k).map(|v| v["value"].clone());
+    assert_eq!(set("account.thread.t1.claude"), Some(json!(ac::binding_show("w", 3))));
+    assert_eq!(set(&ac::session_key("t1", "claude", "", 0)), Some(json!("sess-default")), "the old account's session is kept under its own key");
+    assert_eq!(e.iter().find(|v| v["$"] == "SessionSet").unwrap()["session"], "", "the new account has no session yet: it starts fresh");
+    assert!(e.iter().any(|v| v["$"] == "TurnQueued" && v["text"].as_str().unwrap().contains("Selected another account") && v["text"].as_str().unwrap().contains("make a board")), "it is handed what it missed: {e:?}");
+    let back = json!({"thread":"hub|t1","profile":"","epoch":0,"expected":ac::binding_show("w", 3)});
+    let (_, r) = ask_on(&h, &mut c, "accounts.select", back).await; assert_eq!(r, ok(), "the picture names a thread hub|id: it is the same thread");
+    let (_, r) = ask_on(&h, &mut c, "accounts.select", sel("w", 3, ac::binding_show("", 0))).await; assert_eq!(r, ok());
+    h.commit(&json!({"$":"TurnChanged","thread":"t1","state":"running","at":9})).await.unwrap();
+    let (_, r) = ask_on(&h, &mut c, "accounts.select", sel("", 0, ac::binding_show("w", 3))).await; assert_eq!(r["error"], "Finish or stop the current turn before selecting another account.");
+    crate::settings::accounts_hub::revoke_client(c.client);
+}
+
+#[tokio::test] async fn project_new_and_start_with_text_refuse_without_creating_folder_or_events_when_no_provider() {
+    let h = hub("np-proj").await;
+    let mut about = serde_json::Map::new();
+    for (agent, _) in crate::present::keys::AGENTS {
+        about.insert((*agent).to_string(), json!({"cli": ""}));
+    }
+    let _guard = crate::settings::provider_notice::override_for_test(&h, true, json!({"probed": true, "about": about}));
+    let parent = crate::plat::tmp::dir("cmds-np-dir");
+    let target = parent.join("fresh-proj");
+    let (ev, r) = ask(&h, "project.new", json!({"path": target.to_string_lossy(), "empty": true, "text": "build it"})).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["errorCode"], crate::settings::provider_notice::SEND_GUARD_CODE);
+    assert_eq!(r["error"], crate::settings::provider_notice::SEND_GUARD_ERROR);
+    assert!(ev.is_empty(), "refused project.new must log zero events: {ev:?}");
+    assert!(!target.exists(), "refused project.new must create no folder on disk");
+
+    let (ev2, r2) = ask(&h, "project.start", json!({"project": "p1", "msg": "start-1", "text": "hello"})).await;
+    assert_eq!(r2["ok"], false, "{r2}");
+    assert_eq!(r2["errorCode"], crate::settings::provider_notice::SEND_GUARD_CODE);
+    assert!(ev2.is_empty(), "refused project.start must log zero events: {ev2:?}");
+}
+
+#[tokio::test] async fn mismatched_provider_and_model_are_sanitized_everywhere() {
+    let h = hub("mismatch").await;
+    // Persisted codex + opus (exact bug state) -> thread.create clears model to ""
+    h.commit(&json!({"$":"SettingSet","key":"agent.provider","value":"codex","at":9})).await.unwrap();
+    h.commit(&json!({"$":"SettingSet","key":"agent.model","value":"opus","at":9})).await.unwrap();
+    let (e, r) = ask(&h, "thread.create", json!({"project":"p1"})).await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(e[0]["provider"], "codex");
+    assert_eq!(e[0]["model"], "", "persisted codex+opus must sanitize to default");
+
+    // claude + opus default, explicit provider: "codex" -> must NOT inherit opus
+    h.commit(&json!({"$":"SettingSet","key":"agent.provider","value":"claude","at":10})).await.unwrap();
+    let (e, r) = ask(&h, "thread.create", json!({"project":"p1","provider":"codex"})).await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(e[0]["provider"], "codex");
+    assert_eq!(e[0]["model"], "", "explicit codex must not inherit claude agent.model");
+
+    // Explicit thread.create {provider: "codex", model: "opus"} -> sanitized to ""
+    let (e, r) = ask(&h, "thread.create", json!({"project":"p1","provider":"codex","model":"opus"})).await;
+    assert_eq!(r["ok"], true);
+    let th_codex = r["thread"].as_str().unwrap().to_string();
+    assert_eq!(e[0]["provider"], "codex");
+    assert_eq!(e[0]["model"], "", "explicit codex+opus sanitized");
+    h.commit_many(&e).await.unwrap();
+
+    // thread.modes with "opus" on a codex thread -> sanitized to ""
+    let (e, r) = ask(&h, "thread.modes", json!({"thread": th_codex, "model": "opus"})).await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(e[0]["model"], "", "thread.modes must sanitize opus on codex");
+
+    // thread.provider switching to codex with model "opus" -> sanitized to ""
+    let (e, r) = ask(&h, "thread.provider", json!({"thread": "t1", "provider": "codex", "model": "opus"})).await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(e.iter().find(|x| x["$"] == "ProviderSet").unwrap()["model"], "", "thread.provider must sanitize opus on codex");
+
+    // thread.fork on a persisted codex + opus thread -> fork gets model ""
+    h.commit(&json!({"$":"ThreadCreated","id":"tbad","project":"p1","title":"Bad","env":"local","branch":"","worktree":"","provider":"codex","model":"opus","at":11})).await.unwrap();
+    let (e, r) = ask(&h, "thread.fork", json!({"thread": "tbad"})).await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(e[0]["provider"], "codex");
+    assert_eq!(e[0]["model"], "", "fork of persisted codex+opus clears model");
+}
+

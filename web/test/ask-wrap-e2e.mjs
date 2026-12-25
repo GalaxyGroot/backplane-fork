@@ -1,0 +1,192 @@
+// bun web/test/ask-wrap-e2e.mjs after installing tools/browser dependencies and building web.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+
+const root = resolve(import.meta.dir, "../..");
+const { chromium } = createRequire(resolve(root, "tools/browser/package.json"))("playwright-core");
+const built = await Bun.build({
+  entrypoints: ["chat", "composer", "onboard", "proposal-modal"].map((name) => resolve(root, `web/src/${name}.ts`)),
+  target: "browser",
+  plugins: [{
+    name: "test-locale",
+    setup(build) {
+      build.onResolve({ filter: /^virtual:provider-marks$/ }, () => ({ path: "marks", namespace: "marks" }));
+      build.onLoad({ filter: /.*/, namespace: "marks" }, () => ({ contents: "export const PROVIDER_MARKS={}" }));
+      build.onResolve({ filter: /^virtual:i18n$/ }, () => ({ path: "locale", namespace: "fixture" }));
+      build.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: "export const CATALOGS={en:{}}" }));
+    },
+  }],
+});
+const browser = await chromium.launch({ channel: "chrome", headless: true });
+try {
+  const page = await browser.newPage();
+  const modules = new Map(await Promise.all(built.outputs.map(async (o) => [o.path.split("/").pop(), await o.text()])));
+  await page.route("**/*", (r) => {
+    const js = modules.get(r.request().url().split("/").pop());
+    return r.fulfill(js ? { contentType: "text/javascript", body: js }
+      : { contentType: "text/html", body: '<div id="chat"></div><div id="setup"></div><div id="reports"></div>' });
+  });
+  await page.goto("http://127.0.0.1:39928/");
+  await page.addStyleTag({ path: resolve(root, "web/dist/assets/style.css") });
+  await page.evaluate(async () => {
+    const { ChatView } = await import("/chat.js");
+    const { ComposerView } = await import("/composer.js");
+    const pane = document.querySelector("#chat");
+    pane.className = "bp-center";
+    pane.style.height = "100vh";
+    const chat = new ChatView(pane, {});
+    new ComposerView(pane, {});
+    const ask = {
+      id: "q", kind: "input", state: "open", head: "The agent asks", question: "x".repeat(260),
+      options: [
+        { id: "a", label: "Wait for both changes ".repeat(12), description: "Build all packages ".repeat(18) },
+        { id: "b", label: "x".repeat(180), description: "9".repeat(220) },
+        { id: "c", label: "y".repeat(180) },
+      ],
+    };
+    const token = "x".repeat(260);
+    const { renderOnboardTour } = await import("/onboard.js");
+    renderOnboardTour(document.querySelector("#setup"), {
+      id: "choice", title: "Choose", body: "Sign in",
+      choice_cards: [{ id: "local", title: token, desc: token, cta: "Connect to this account ".repeat(4) }],
+    }, {});
+    const { ProposalModalController } = await import("/proposal-modal.js");
+    const modal = new ProposalModalController(() => {});
+    modal.sync([{ id: "p", proposal: { items: [{ key: "theme", label: token, page: token, proposed: token }] } }]);
+    modal.setError("p", token);
+    const failed = { kind: "user", text: "aaa", localState: "failed" };
+    chat.setThread({ id: "t" }, [
+      { ...failed, id: "local-1", localWhy: "No AI provider connected yet. Open Settings → Accounts to connect Claude, Codex, Antigravity, or another provider." },
+      { ...failed, id: "local-2", localWhy: token, text: token, attachments: [{ name: token + ".txt" }] },
+      { id: "a", kind: "assistant", text: token },
+      { id: "q", kind: "ask", ask },
+    ], false, null, null);
+    new ChatView(document.querySelector("#reports"), {}).setThread({ id: "r" }, [
+      { id: "report", at: 1700000000000, kind: "assistant", text: "Landed", push: { items: [{
+        kind: "landed", badge: "LANDED", title: "Fixed and landed", body: token,
+        project: { id: "p", title: token, icon: "cpu", css: "#5b9cf5" }, source: token, checks: "passed", links: ["PR #2567", "Open thread", token].map(label => ({ label, url: "https://example.org" })),
+      }] } },
+    ], false, null, null);
+    chat.setNoProvider({ head: "No provider", text: token, button: "Accounts" });
+  });
+  // A split chat stays narrow even when the window is wide.
+  await page.setViewportSize({ width: 1320, height: 900 });
+  for (const width of [240, 350, 930]) {
+    await page.locator("#reports").evaluate((el, w) => { el.style.width = w + "px"; }, width);
+    const report = await page.getByTestId("push-report").evaluate((card) => {
+      const box = card.getBoundingClientRect();
+      const buttons = [...card.querySelectorAll(".bp-push-pill .bp-push-link-word")];
+      const leaks = [...card.querySelectorAll(".bp-push-head > *, .bp-push-actions > *, .bp-push-body")]
+        .filter(n => n.getBoundingClientRect().left < box.left - 1 || n.getBoundingClientRect().right > box.right + 1);
+      const owner = card.querySelector(".bp-push-project-name");
+      const source = card.querySelector(".bp-push-src");
+      const icon = card.querySelector('[data-project-icon="cpu"] svg');
+      const kind = card.querySelector(".bp-push-kind");
+      const fits = icon.getBoundingClientRect().width === 14 && kind.scrollWidth <= kind.clientWidth &&
+        [owner, source].every(n => n.clientWidth > 0 && n.scrollWidth > n.clientWidth && getComputedStyle(n).textOverflow === "ellipsis");
+      return { fits, leaks: leaks.length, single: buttons.filter(n => {
+        const range = document.createRange();
+        range.selectNodeContents(n);
+        return n.clientWidth > 0 && new Set([...range.getClientRects()].map(r => r.top)).size === 1;
+      }).length, wrapped: getComputedStyle(card.querySelector(".bp-push-head")).flexWrap };
+    });
+    assert.deepEqual(report, { fits: true, leaks: 0, single: 3, wrapped: width < 560 ? "wrap" : "nowrap" }, `report at ${width}`);
+  }
+  for (const width of [930, 280, 420]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.locator("#chat").evaluate((el, w) => { el.style.width = w + "px"; }, width);
+    // Check both edges of each painted text fragment. scrollWidth alone misses
+    // overflow to the left of a right-aligned flex row.
+    const bounds = await page.evaluate(() => {
+      const leaks = [];
+      const cards = document.querySelectorAll(".bp-entry-user, .bp-entry-assistant, .bp-no-provider, .bp-ask-card, .bp-proposal-dialog, .bp-ob-card");
+      for (const card of cards) {
+        const box = card.getBoundingClientRect();
+        const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+        const range = document.createRange();
+        while (walker.nextNode()) {
+          range.selectNodeContents(walker.currentNode);
+          for (const rect of range.getClientRects()) {
+            if (rect.left < box.left - 1 || rect.right > box.right + 1) {
+              leaks.push([card.className, walker.currentNode.parentElement.className, rect.left, rect.right]);
+              break;
+            }
+          }
+        }
+      }
+      const failures = [...document.querySelectorAll(".bp-entry-time.is-failed")];
+      const wrapped = failures.filter((el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return range.getClientRects().length > 1;
+      });
+      return { cards: cards.length, wrapped: wrapped.length, actions: document.querySelectorAll(".bp-entry-user .bp-entry-act").length, leaks };
+    });
+    assert.deepEqual(bounds, { cards: 7, wrapped: 2, actions: 8, leaks: [] }, `text bounds at ${width}`);
+    const dock = await page.locator("#chat").evaluate((pane) => {
+      const scroll = pane.querySelector(".bp-timeline-scroll");
+      scroll.scrollTop = scroll.scrollHeight;
+      const composer = pane.querySelector(".bp-composer").getBoundingClientRect();
+      const card = pane.querySelector(".bp-ask-card").getBoundingClientRect();
+      const send = pane.querySelector('[data-testid="composer-send"]').getBoundingClientRect();
+      return {
+        bottom: Math.round(pane.getBoundingClientRect().bottom - composer.bottom),
+        padding: Math.round(composer.bottom - send.bottom),
+        gap: Math.round(composer.top - card.bottom),
+      };
+    });
+    assert.equal(dock.bottom, 0, `composer at ${width}`);
+    assert.ok(dock.padding >= 0 && dock.padding <= 16, `Send padding ${dock.padding} at ${width}`);
+    assert.ok(dock.gap >= 0 && dock.gap <= 32, `ask gap ${dock.gap} at ${width}`);
+    const card = page.getByTestId("ask-q");
+    const result = await card.evaluate((el) => {
+      const fields = [...el.querySelectorAll(".bp-ask-opt-label, .bp-ask-opt-desc")];
+      return {
+        overflow: [el, ...el.querySelectorAll(".bp-ask-opts, button"), ...fields]
+          .filter((node) => node.scrollWidth > node.clientWidth).map((node) => node.className),
+        wrapped: fields.filter((node) => {
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          return range.getClientRects().length > 1;
+        }).length,
+      };
+    });
+    assert.deepEqual(result, { overflow: [], wrapped: 5 }, `chat width ${width}`);
+  }
+
+  // Hit the indicator, row padding and description in a narrow scrolling chat.
+  await page.reload();
+  await page.addStyleTag({ path: resolve(root, "web/dist/assets/style.css") });
+  await page.setViewportSize({ width: 310, height: 380 });
+  await page.evaluate(async () => {
+    const { ChatView } = await import("/chat.js");
+    const pane = document.querySelector("#chat");
+    pane.className = "bp-center";
+    pane.style.height = "100vh";
+    window.answers = [];
+    const chat = new ChatView(pane, { onAnswerAsk: (...args) => window.answers.push(args) });
+    const ask = {
+      id: "multi", kind: "input", state: "open", question: "Which items?", multi: true, allowOther: true,
+      options: Array.from("ABCDEFG", label => ({ id: label, label, description: "Include in the review" })),
+    };
+    chat.setThread({ id: "t" }, [{ id: "q", kind: "ask", ask }], false, null, null);
+  });
+  const card = page.getByTestId("ask-multi");
+  const options = card.locator(".bp-ask-opt-btn");
+  const first = options.first();
+  const mark = first.locator(".bp-ask-opt-label");
+  await mark.click({ position: { x: 5, y: 8 } });
+  assert.equal(await first.getAttribute("aria-pressed"), "true");
+  assert.equal(await mark.textContent(), "✓ A");
+  await first.click({ position: { x: 5, y: 8 } });
+  assert.equal(await mark.textContent(), "○ A");
+  await options.last().locator(".bp-ask-opt-desc").click();
+  await mark.click({ position: { x: 5, y: 8 } });
+  await card.locator("input").fill("  extra  ");
+  assert.deepEqual(await page.evaluate(() => window.answers), []);
+  await card.locator(".bp-ask-other button.primary").click();
+  assert.deepEqual(await page.evaluate(() => window.answers), [["multi", "A, G, extra"]]);
+} finally {
+  await browser.close();
+}

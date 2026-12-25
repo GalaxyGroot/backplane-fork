@@ -1,0 +1,645 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
+
+const WEB_DIR = import.meta.dir;
+const ROOT = resolve(WEB_DIR, "..");
+const SRC_DIR = join(WEB_DIR, "src");
+// --dev-profile (developers only, docs/DEV-PROFILE.md): the client with its profiler (src/dev-profile.ts), written to web/dist-dev-profile/, never
+// to web/dist (what the hub embeds and ships). Every other build defines __BP_DEV_PROFILE__ false, the minifier drops the profiler, and a bundle
+// that still holds its marker is refused below.
+const DEV_PROFILE = process.argv.includes("--dev-profile");
+const DEV_MARK = "bp-dev-profile-web-enabled";
+const DIST_DIR = join(WEB_DIR, DEV_PROFILE ? "dist-dev-profile" : "dist");
+const STYLE_SRC = join(ROOT, "assets/web/style.css");
+const PROVIDERS_DIR = join(ROOT, "assets/providers");
+const I18N_DIR = join(ROOT, "i18n");
+const CHECK_ONLY = process.argv.includes("--check");
+const PROVIDER_MARK_NAMES = ["claude", "codex", "grok", "muse", "antigravity", "opencode", "pi", "omp", "deepseek"];
+
+function buildProviderMarksBundle(): string {
+  const marks: Record<string, { viewBox: string; d: string }> = {};
+  for (const name of PROVIDER_MARK_NAMES) {
+    const p = join(PROVIDERS_DIR, `${name}.svg`);
+    if (!existsSync(p)) continue;
+    const svg = readFileSync(p, "utf8");
+    const vb = /\bviewBox="([^"]+)"/.exec(svg)?.[1] ?? "0 0 24 24";
+    const d = /<path\b[^>]*\bd="([^"]+)"/.exec(svg)?.[1] ?? "";
+    if (d) marks[name] = { viewBox: vb, d };
+  }
+  return `export const PROVIDER_MARKS: Record<string, { viewBox: string; d: string }> = ${JSON.stringify(marks)};\n`;
+}
+
+function walkFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const name of readdirSync(dir).sort()) {
+    if (name.startsWith(".")) continue;
+    const full = join(dir, name);
+    const st = statSync(full);
+    if (st.isDirectory()) out.push(...walkFiles(full));
+    else if (st.isFile()) out.push(full);
+  }
+  return out;
+}
+
+function sha256(buf: Buffer | string): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function parseMsg(path: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  if (!existsSync(path)) return map;
+  for (const raw of readFileSync(path, "utf8").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    const val = line.slice(eq + 1).trim();
+    if (key) map[key] = val;
+  }
+  return map;
+}
+
+function literalI18nKeys(tsFiles: string[]): string[] {
+  const keys = new Set<string>();
+  const re = /\bt\(\s*["']([a-zA-Z0-9_.-]+)["']/g;
+  for (const f of tsFiles) {
+    const txt = readFileSync(f, "utf8");
+    for (const m of txt.matchAll(re)) keys.add(m[1]);
+  }
+  return [...keys].sort();
+}
+
+function collectI18nKeys(tsFiles: string[]): string[] {
+  const keys = new Set<string>([
+    ...literalI18nKeys(tsFiles),
+    "common.cancel",
+    "web.pair.cancelled", // a cancelled sign-in, in the hub's words (trs)
+    "common.close",
+    "common.copy",
+    "common.delete",
+    "common.save",
+    "common.remove",
+    "thread.new",
+    "project.create.detail", // The keybind registry sends its English detail at runtime.
+    "composer.placeholder",
+    "composer.send",
+    "composer.stop",
+    "menu.pin",
+    "menu.unpin",
+    "menu.settle",
+    "phone.unsettle",
+    "tools.retry",
+    "tools.pinned",
+    "notify.settled",
+    "secret.you",
+    "model.col.agent",
+    "tour.title.bots",
+    "bots.rooms",
+    "gpui.acct.connected",
+    "gpui.acct.not.connected",
+    "gpui.acct.sign.in.expired",
+    "gpui.unsent",
+    "gpui.refused",
+    "agy.signout",
+    "gpui.filter.projects.and.threads",
+    "reply.to",
+    "palette.settings",
+    "settings.lang",
+    "palette.newthread",
+    "palette.diff",
+    "gpui.b.in.reply.to",
+    "gpui.follow.paused",
+    "gpui.follow.wait",
+    // Rail labels and hub `why` strings (PR #1367 / #1376)
+    "viewer.board",
+    "viewer.schematic",
+    "viewer.solid",
+    "gpui.gerbers",
+    "viewer.mech",
+    "viewer.files",
+    "viewer.diff",
+    "viewer.review",
+    "bots.tab.browser",
+    "palette.terminal",
+    "gpui.commands",
+    "gpui.rail.no.board",
+    "gpui.rail.no.schematic",
+    "gpui.rail.no.mech",
+    "gpui.rail.split.needs.both",
+    "gpui.mgmt.plan.st.blocked",
+    "gpui.mgmt.plan.st.routing",
+    "gpui.mgmt.plan.st.awaiting",
+    "gpui.mgmt.plan.st.verified",
+    "gpui.mgmt.plan.st.routed",
+    "gpui.mgmt.plan.st.approved",
+    "gpui.mgmt.plan.st.partial",
+    "gpui.mgmt.plan.st.rejected",
+    "gpui.mgmt.plan.st.empty",
+    "provider.notice.head",
+    "provider.notice.text.none",
+    "provider.notice.text.signedout",
+    "provider.notice.button",
+    "provider.notice.senderr",
+    "provider.notice.senderr.remote",
+    // Settings › Ring: texts the pure model names by key (ring-model.ts)
+    "ring.no.recordings.yet",
+    "web.ring.count",
+    "web.ring.count.one",
+    "web.ring.found",
+    "web.ring.not.heard",
+    "web.ring.app.words",
+    "web.ring.heard.by",
+    "web.ring.heard.by.sure",
+    "web.ring.state.sent",
+    "web.ring.state.new",
+    "web.ring.state.heard",
+    "web.ring.state.failed",
+    "web.ring.state.busy",
+    // a bot row's mood word (sidebar.ts MOOD_WORD_KEYS)
+    "bots.mood.sleep",
+    "bots.mood.idle",
+    "bots.mood.work",
+    "bots.mood.think",
+    "bots.mood.wait",
+    "bots.mood.talk",
+    "bots.mood.error",
+    "bots.mood.away",
+    "bots.mood.asleep",
+    "bots.mood.unreachable",
+    // lines the hub names by key: a bot's presence (net/presence.rs), the fleet bar (present/fleet.rs), a remote job's state and reason (bots/action.rs)
+    "presence.awake",
+    "presence.awake.here",
+    "presence.asleep",
+    "presence.asleep.since",
+    "presence.asleep.queued",
+    "presence.asleep.since.queued",
+    "presence.unreachable",
+    "presence.unreachable.since",
+    "presence.unreachable.queued",
+    "presence.unreachable.since.queued",
+    "presence.restarting",
+    "presence.moving",
+    "presence.moving.out",
+    "presence.moving.checking",
+    "presence.moving.copying",
+    "presence.moving.switching",
+    "presence.moving.back",
+    "presence.moving.undoing",
+    "presence.move.failed",
+    "presence.move.failed.out",
+    "presence.move.failed.target.away",
+    "presence.move.failed.target.probation",
+    "presence.move.failed.log.too.old",
+    "presence.move.failed.proto.incompatible",
+    "presence.move.failed.disk.full",
+    "presence.move.failed.provider.missing",
+    "presence.move.failed.already.moving",
+    "presence.move.failed.unsafe.path",
+    "presence.move.failed.restarted.during.move",
+    "presence.move.failed.transfer.failed",
+    "presence.move.failed.not.paired",
+    "presence.move.failed.low.memory",
+    "presence.stale",
+    "presence.act.move.here",
+    "presence.act.dismiss",
+    "presence.kind.cloud",
+    "presence.kind.org",
+    "presence.kind.selfhosted",
+    "presence.kind.desktop",
+    "presence.home.here",
+    "presence.home.kind",
+    "action.state.reserved",
+    "action.state.running",
+    "action.state.succeeded",
+    "action.state.failed",
+    "action.state.cancelled",
+    "action.state.outcome.unknown",
+    "action.reason.timeout",
+    "action.reason.provider.restart",
+    "action.reason.lease.changed",
+    "action.reason.pre.execution.denied",
+    "action.reason.cancelled.by.user",
+    "action.reason.cancelled.by.system",
+    "action.reason.reconciled.succeeded",
+    "action.reason.reconciled.not.applied",
+    "fleet.current",
+    "fleet.rolling",
+    "fleet.draining",
+    "fleet.away.behind",
+    "fleet.probation",
+    "fleet.soak",
+    "fleet.standby.lagging",
+    "fleet.refused.log.too.new",
+    "fleet.refused.log.too.new.generic",
+    "fleet.machine.current",
+    "fleet.machine.older",
+    "fleet.machine.draining",
+    "fleet.machine.away",
+    "fleet.local.behind",
+    "fleet.machine.unknown",
+    "delivery.queued.phone",
+    "delivery.queued.computer",
+    "delivery.queued.browser",
+    "delivery.home.asleep",
+    "delivery.target.asleep",
+    "delivery.failed.send",
+    "delivery.failed.too.large",
+    "delivery.failed.not.allowed",
+    "delivery.failed.bot.removed",
+    "delivery.received",
+    "delivery.seen",
+    "delivery.action.edit",
+    "delivery.action.remove",
+    "delivery.action.wait",
+    "delivery.action.cancel",
+    "delivery.action.choose.machine",
+    "prompt.second.machine",
+    "prompt.second.machine.allow",
+    "prompt.second.machine.skip",
+    "prompt.second.machine.settings.hint",
+    "bot.tools.not.allowed.on.machine",
+    "onboard.cloud.cost.summary",
+    "onboard.cloud.cost.confirm",
+    "onboard.cloud.cost.cancel",
+    "task.state.reserved",
+    "task.state.running",
+    "task.state.succeeded",
+    "task.state.failed",
+    "task.state.cancelled",
+    "task.state.outcome.unknown",
+    "task.action.cancel",
+    "task.action.request.stop",
+    "task.action.open.result",
+    "task.action.check.result",
+    "task.action.run.again",
+    "task.title.thread.launch",
+    "task.title.thread.launch.generic",
+    "task.title.thread.send",
+    "task.title.thread.interrupt",
+    "task.title.thread.update",
+    "task.title.thread.settle",
+    "task.title.other",
+    "task.predispatch",
+    "task.predispatch.no.revision",
+    "approval.bot.action",
+    "approval.bot.action.unattended",
+    "approval.thread.action",
+    "approval.bot.migrate",
+    "approval.bot.migrate.unattended",
+    "approval.bot.secret",
+    "approval.bot.secret.unattended",
+    "approval.scope.once",
+    "approval.scope.session",
+    "approval.scope.until",
+    "approval.scope.project",
+    "approval.action.allow.once",
+    "approval.action.allow.session",
+    "approval.action.allow.until",
+    "approval.action.allow.project",
+    "approval.action.deny",
+    "approval.request.expires",
+    "approval.status.approved.once",
+    "approval.status.approved.until",
+    "approval.status.approved.project",
+    "approval.status.denied",
+    "approval.status.expired",
+    "approval.stale",
+    "memory.conflict.prompt",
+    "memory.conflict.prompt.many",
+    "memory.conflict.keep",
+  ]);
+  for (const k of Object.keys(parseMsg(join(I18N_DIR, "en.msg")))) {
+    if (k.startsWith("push.ui.") || k.startsWith("machines.setup.ui.") || k.startsWith("sexcrandr.")) keys.add(k);
+  }
+  return [...keys].sort();
+}
+
+function buildI18nBundle(keys: string[]) {
+  const catalogs: Record<string, Record<string, string>> = {};
+  for (const lang of ["en", "es", "ja"]) {
+    const all = parseMsg(join(I18N_DIR, `${lang}.msg`));
+    const filtered: Record<string, string> = {};
+    for (const k of keys) {
+      if (all[k] !== undefined) filtered[k] = all[k];
+    }
+    catalogs[lang] = filtered;
+  }
+  // The host checks the canonical, expanded catalogs in web_dist_fresh.rs.
+  const fingerprint = sha256(`export const CATALOGS: Record<string, Record<string, string>> = ${JSON.stringify(catalogs)};\n`);
+  // Ship the key list only once. JSON null preserves missing translations
+  // separately from empty strings, so the normal locale fallback still works.
+  const translations = Object.fromEntries(Object.entries(catalogs).map(([lang, messages]) =>
+    [lang, keys.map(key => messages[key])]));
+  const source = `
+    const keys = ${JSON.stringify(keys)};
+    export const CATALOGS: Record<string, Record<string, string>> = {};
+    for (const [lang, values] of Object.entries(${JSON.stringify(translations)})) {
+      const messages: Record<string, string> = {};
+      values.forEach((value, i) => {
+        if (value !== null) messages[keys[i]] = value;
+      });
+      CATALOGS[lang] = messages;
+    }
+  `;
+  return { source, fingerprint };
+}
+
+function extractBaseTokens(cssText: string): string {
+  // Take the canonical :root, html.light, status variables, and reset/button rules
+  // from assets/web/style.css (all of it before the first button state) so the web UI shares the exact desktop palette.
+  const lines = cssText.split(/\r?\n/);
+  const end = lines.findIndex((l) => l.startsWith("button:hover"));
+  if (end < 0) throw new Error("assets/web/style.css: no button:hover rule after the shared tokens");
+  return lines.slice(0, end).join("\n");
+}
+
+function buildCss(): string {
+  const parts: string[] = [
+    "/* Generated by web/build.ts — tokens from assets/web/style.css */",
+    extractBaseTokens(readFileSync(STYLE_SRC, "utf8")),
+    readFileSync(join(SRC_DIR, "shell.css"), "utf8"),
+  ];
+  const proposalCss = join(SRC_DIR, "proposal-modal.css");
+  if (existsSync(proposalCss)) {
+    parts.push(readFileSync(proposalCss, "utf8"));
+  }
+  const usageCss = join(SRC_DIR, "usage-popover.css");
+  if (existsSync(usageCss)) {
+    parts.push(readFileSync(usageCss, "utf8"));
+  }
+  const lifecycleCss = join(SRC_DIR, "sidebar-lifecycle.css");
+  if (existsSync(lifecycleCss)) {
+    parts.push(readFileSync(lifecycleCss, "utf8"));
+  }
+  const respCss = join(SRC_DIR, "viewers/responsive.css");
+  if (existsSync(respCss)) {
+    parts.push(readFileSync(respCss, "utf8"));
+  }
+  const filesCss = join(SRC_DIR, "viewers/files.css");
+  if (existsSync(filesCss)) {
+    parts.push(readFileSync(filesCss, "utf8"));
+  }
+  const sandboxCss = join(SRC_DIR, "sandbox.css");
+  if (existsSync(sandboxCss)) {
+    parts.push(readFileSync(sandboxCss, "utf8"));
+  }
+  const diffCss = join(SRC_DIR, "viewers/diff.css");
+  if (existsSync(diffCss)) {
+    parts.push(readFileSync(diffCss, "utf8"));
+  }
+  const botTasksCss = join(SRC_DIR, "bot-tasks.css");
+  if (existsSync(botTasksCss)) {
+    parts.push(readFileSync(botTasksCss, "utf8"));
+  }
+  return parts
+    .join("\n")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\s*\n\s*/g, "")
+    .replace(/\s*([{};,])\s*/g, "$1")
+    .replace(/:\s+/g, ":")
+    .replace(/;}/g, "}")
+    .replace(/ > /g, ">")
+    .replace(/(?<![\w.#-])0\.(\d)/g, ".$1") + "\n";
+}
+
+async function buildInto(outDir: string): Promise<void> {
+  const assetsDir = join(outDir, "assets");
+  mkdirSync(assetsDir, { recursive: true });
+
+  const tsFiles = walkFiles(SRC_DIR).filter((f) => f.endsWith(".ts"));
+  // the pairing page is built apart with its own texts (below): the app does not carry them too
+  const i18nKeys = collectI18nKeys(tsFiles.filter((f) => f !== join(SRC_DIR, "pair.ts")));
+  const { source: i18nSource, fingerprint: i18nSubsetSha256 } = buildI18nBundle(i18nKeys);
+
+  const i18nPlugin = (source: string): Bun.BunPlugin => ({
+    name: "backplane-i18n",
+    setup(build) {
+      build.onResolve({ filter: /^virtual:i18n$/ }, () => ({
+        path: "virtual:i18n",
+        namespace: "bp-i18n",
+      }));
+      build.onLoad({ filter: /.*/, namespace: "bp-i18n" }, () => ({
+        contents: source,
+        loader: "ts",
+      }));
+    },
+  });
+
+  const providerMarksSource = buildProviderMarksBundle();
+  const providerMarksPlugin: Bun.BunPlugin = {
+    name: "backplane-provider-marks",
+    setup(build) {
+      build.onResolve({ filter: /^virtual:provider-marks$/ }, () => ({
+        path: "virtual:provider-marks",
+        namespace: "bp-provider-marks",
+      }));
+      build.onLoad({ filter: /.*/, namespace: "bp-provider-marks" }, () => ({
+        contents: providerMarksSource,
+        loader: "ts",
+      }));
+    },
+  };
+
+  const viewerPanePath = join(SRC_DIR, "viewers/viewer-pane.ts");
+  const viewerPlugin: Bun.BunPlugin = {
+    name: "backplane-viewer-pane",
+    setup(build) {
+      build.onResolve({ filter: /^virtual:viewer-pane$/ }, () =>
+        existsSync(viewerPanePath)
+          ? { path: viewerPanePath }
+          : { path: "virtual:viewer-pane", namespace: "bp-viewer-stub" },
+      );
+      build.onLoad({ filter: /.*/, namespace: "bp-viewer-stub" }, () => ({
+        contents: "export const mountViewerPane = null;\n",
+        loader: "ts",
+      }));
+    },
+  };
+
+  // Keep vendored @xterm/xterm@5.5.0 verbatim on disk while replacing its 3 inline-style
+  // DOM calls with CSP-safe Constructable Stylesheets (`adoptedStyleSheets`) + CSSOM `setProperty`.
+  const xtermCspPlugin: Bun.BunPlugin = {
+    name: "backplane-xterm-csp",
+    setup(build) {
+      build.onLoad({ filter: /vendor\/xterm\/xterm\.js$/ }, ({ path }) => {
+        let src = readFileSync(path, "utf8");
+        const sheetShim =
+          `(()=>{const __s=new CSSStyleSheet(),__d=this._document;__d.adoptedStyleSheets=[...__d.adoptedStyleSheets,__s];return{set textContent(v){__s.replaceSync(v)},remove(){__d.adoptedStyleSheets=__d.adoptedStyleSheets.filter(x=>x!==__s)}}})()`;
+        const replacements: [string, string][] = [
+          [
+            `this._dimensionsStyleElement||(this._dimensionsStyleElement=this._document.createElement("style"),this._screenElement.appendChild(this._dimensionsStyleElement))`,
+            `this._dimensionsStyleElement||(this._dimensionsStyleElement=${sheetShim})`,
+          ],
+          [
+            `this._themeStyleElement||(this._themeStyleElement=this._document.createElement("style"),this._screenElement.appendChild(this._themeStyleElement))`,
+            `this._themeStyleElement||(this._themeStyleElement=${sheetShim})`,
+          ],
+          [
+            `_addStyle(e,t){e.setAttribute("style",\`\${e.getAttribute("style")||""}\${t};\`)`,
+            `_addStyle(e,t){const i=t.indexOf(":");if(i>0)e.style.setProperty(t.slice(0,i).trim(),t.slice(i+1).trim())`,
+          ],
+        ];
+        for (const [from, to] of replacements) {
+          if (!src.includes(from)) {
+            throw new Error(`xterm CSP rewrite target not found in ${path}: ${from.slice(0, 48)}`);
+          }
+          src = src.replace(from, to);
+        }
+        return { contents: src, loader: "js" };
+      });
+    },
+  };
+
+  const entrypoints = [join(SRC_DIR, "app.ts")];
+  const wasmEntry = join(SRC_DIR, "wasm.ts");
+  if (existsSync(wasmEntry)) entrypoints.push(wasmEntry);
+  const workerEntry = join(SRC_DIR, "viewers/mesh-worker.ts");
+  if (existsSync(workerEntry)) entrypoints.push(workerEntry);
+  const termEntry = join(SRC_DIR, "viewers/terminal.ts");
+  if (existsSync(termEntry)) entrypoints.push(termEntry);
+  // the side explorer's editor (CodeMirror 6, vendored): its own lazy chunk, loaded when a text file first opens
+  const editorEntry = join(SRC_DIR, "viewers/editor.ts");
+  if (existsSync(editorEntry)) entrypoints.push(editorEntry);
+  // the usage charts of Settings, Accounts: loaded when that page first opens
+  entrypoints.push(join(SRC_DIR, "usage-chart.ts"));
+
+  // Pairing runs before the app loads and uses only literal t() calls in pair.ts.
+  // Build it separately so it doesn't ship a second copy of the app's catalogs.
+  const pair = join(SRC_DIR, "pair.ts");
+  for (const [entries, catalog] of [
+    [entrypoints, i18nSource],
+    [[pair], buildI18nBundle(literalI18nKeys([pair])).source],
+  ] as const) {
+    const res = await Bun.build({
+      entrypoints: [...entries],
+      outdir: assetsDir,
+      target: "browser",
+      format: "esm",
+      minify: true,
+      sourcemap: "none",
+      splitting: false,
+      naming: "[name].[ext]",
+      plugins: [i18nPlugin(catalog), providerMarksPlugin, viewerPlugin, xtermCspPlugin],
+      define: { __BP_DEV_PROFILE__: DEV_PROFILE ? "true" : "false" },
+    });
+    if (!res.success) {
+      for (const log of res.logs) console.error(log);
+      process.exit(1);
+    }
+  }
+  for (const f of walkFiles(assetsDir)) {
+    if (!f.endsWith(".js")) continue;
+    const has = readFileSync(f, "utf8").includes(DEV_MARK);
+    if (!DEV_PROFILE && has) { console.error(`the developer profiler leaked into a production bundle: ${f}`); process.exit(1); }
+    if (DEV_PROFILE && f.endsWith("app.js") && !has) { console.error(`the dev-profile build lost its profiler: ${f}`); process.exit(1); }
+  }
+
+  // Copy HTML shells, favicons, and lazy vendor assets (xterm.css loaded only when Terminal opens)
+  writeFileSync(join(outDir, "index.html"), readFileSync(join(SRC_DIR, "index.html")));
+  writeFileSync(join(outDir, "pair.html"), readFileSync(join(SRC_DIR, "pair.html")));
+  const wasmHtml = join(SRC_DIR, "wasm.html");
+  if (existsSync(wasmHtml)) writeFileSync(join(outDir, "wasm.html"), readFileSync(wasmHtml));
+  const wasmCss = join(SRC_DIR, "browser-mode/wasm.css");
+  if (existsSync(wasmCss)) writeFileSync(join(assetsDir, "wasm.css"), readFileSync(wasmCss));
+  const wasmCoreBin = join(WEB_DIR, "vendor/bp-wasm-core/bp-wasm-core.wasm");
+  if (existsSync(wasmCoreBin)) writeFileSync(join(assetsDir, "bp-wasm-core.wasm"), readFileSync(wasmCoreBin));
+  writeFileSync(join(assetsDir, "style.css"), buildCss(), "utf8");
+  const xtermCss = join(WEB_DIR, "vendor/xterm/xterm.css");
+  if (existsSync(xtermCss)) writeFileSync(join(assetsDir, "xterm.css"), readFileSync(xtermCss));
+  for (const icon of ["favicon.svg", "favicon-light.svg"]) {
+    const src = join(ROOT, "assets/web", icon);
+    if (existsSync(src)) writeFileSync(join(assetsDir, icon), readFileSync(src));
+  }
+  const notifyMp3 = join(ROOT, "assets/sounds/notify.mp3");
+  if (existsSync(notifyMp3)) writeFileSync(join(assetsDir, "notify.mp3"), readFileSync(notifyMp3));
+
+  // Compute deterministic manifest of outputs and inputs
+  const inputs: Record<string, string> = {};
+  for (const f of [
+    ...walkFiles(SRC_DIR),
+    ...walkFiles(join(WEB_DIR, "vendor")),
+    join(WEB_DIR, "build.ts"),
+    ...PROVIDER_MARK_NAMES.map((n) => join(PROVIDERS_DIR, `${n}.svg`)),
+    join(ROOT, "assets/web/favicon.svg"),
+    join(ROOT, "assets/web/favicon-light.svg"),
+    join(ROOT, "assets/sounds/notify.mp3"),
+  ]) {
+    if (existsSync(f)) inputs[relative(ROOT, f).replace(/\\/g, "/")] = sha256(readFileSync(f));
+  }
+  const styleTokensSha256 = sha256(extractBaseTokens(readFileSync(STYLE_SRC, "utf8")));
+
+  const outputs: Record<string, { bytes: number; gzipBytes: number; sha256: string }> = {};
+  let totalAssetGz = 0;
+  for (const f of walkFiles(outDir)) {
+    const rel = relative(outDir, f).replace(/\\/g, "/");
+    const buf = readFileSync(f);
+    const gz = gzipSync(buf, { level: 9 }).length;
+    outputs[rel] = { bytes: buf.length, gzipBytes: gz, sha256: sha256(buf) };
+    if (rel.endsWith(".js") || rel.endsWith(".css")) totalAssetGz += gz;
+  }
+
+  const manifest = {
+    version: 1,
+    totalAssetGzipBytes: totalAssetGz,
+    styleTokensSha256,
+    i18nKeys,
+    i18nSubsetSha256,
+    inputs,
+    outputs,
+  };
+  writeFileSync(join(outDir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+}
+
+function compareDirs(expected: string, actual: string): string[] {
+  const diffs: string[] = [];
+  const expFiles = walkFiles(expected).map((f) => relative(expected, f));
+  const actFiles = walkFiles(actual).map((f) => relative(actual, f));
+  const all = new Set([...expFiles, ...actFiles]);
+  for (const rel of [...all].sort()) {
+    const a = join(expected, rel);
+    const b = join(actual, rel);
+    if (!existsSync(b)) diffs.push(`missing in web/dist: ${rel}`);
+    else if (!existsSync(a)) diffs.push(`extra in web/dist: ${rel}`);
+    else if (!readFileSync(a).equals(readFileSync(b))) diffs.push(`stale in web/dist: ${rel}`);
+  }
+  return diffs;
+}
+
+if (CHECK_ONLY) {
+  const stage = mkdtempSync(join(tmpdir(), "bp-web-check-"));
+  try {
+    await buildInto(stage);
+    const diffs = compareDirs(stage, DIST_DIR);
+    if (diffs.length > 0) {
+      console.error("web/dist is out of date with web/src (run scripts/build-web.sh):");
+      for (const d of diffs) console.error("  " + d);
+      process.exit(1);
+    }
+    const m = JSON.parse(readFileSync(join(DIST_DIR, "manifest.json"), "utf8"));
+    console.log(`web/dist is up to date (JS+CSS ${(m.totalAssetGzipBytes / 1024).toFixed(1)} KB gz)`);
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
+} else {
+  const stage = mkdtempSync(join(tmpdir(), "bp-web-build-"));
+  try {
+    await buildInto(stage);
+    rmSync(DIST_DIR, { recursive: true, force: true });
+    mkdirSync(DIST_DIR, { recursive: true });
+    for (const f of walkFiles(stage)) {
+      const rel = relative(stage, f);
+      const dst = join(DIST_DIR, rel);
+      mkdirSync(dirname(dst), { recursive: true });
+      writeFileSync(dst, readFileSync(f));
+    }
+    const m = JSON.parse(readFileSync(join(DIST_DIR, "manifest.json"), "utf8"));
+    console.log(`built web/dist (JS+CSS ${(m.totalAssetGzipBytes / 1024).toFixed(1)} KB gz)`);
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
+}

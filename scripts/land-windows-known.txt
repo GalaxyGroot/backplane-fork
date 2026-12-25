@@ -1,0 +1,9 @@
+# The Windows gate's known failures (scripts/land-windows.sh): hub tests that fail on the gate's VM on origin/main itself. They still run on every gate;
+# a failure of one of these does not hold a landing (it is named in land.sh's output), a failure of any other test does. One test per line, its full
+# nextest name, then why; `flaky NAME` for a known flake (its passes are not news). The Windows lane (t1795078581-215) owns fixing them: when one passes again, land.sh says so; take it off this list then.
+# We file no GitHub issue for our own findings: the reference is this file and the PR that added it.
+
+# Windows faults on main: path text with a / where Windows gives \ (also red on GitHub's windows-latest, ci.yml hub job, at 2122ce898f; the rest of
+# that group was fixed by 8e343ceec9)
+
+# the gate's VM only (green on GitHub's windows-latest): the tests run in an ssh logon, not a runner service

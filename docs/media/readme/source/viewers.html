@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RoyalBlue54L viewer composition — current UI, 2026-11-01</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;background:#0b0d10}
+#composition{position:relative;width:1586px;height:1319px;background:#0b0d10}
+.panel{position:absolute;overflow:hidden}.panel img{position:absolute;max-width:none}
+.primary{left:12px;top:12px;width:775px;height:564px}.pcb{left:799px;top:12px;width:775px;height:564px}
+.primary img,.pcb img{left:-825px;top:-36px;width:1600px}
+.schematic{left:12px;top:588px;width:1562px;height:719px}.schematic img{left:-638px;top:-36px;width:2200px}
+</style>
+<div id="composition">
+ <div class="panel primary"><img src="A-3d-frame.png" alt="Current RoyalBlue54L 3D viewer"></div>
+ <div class="panel pcb"><img src="A-board-frame.png" alt="Current RoyalBlue54L Board viewer"></div>
+ <div class="panel schematic"><img src="A-schematic-frame.png" alt="Current RoyalBlue54L nRF54L15 schematic viewer"></div>
+</div>
+<script>document.querySelector('#composition').style.zoom=Number(new URLSearchParams(location.search).get('scale')||100)/100;</script>
+</html>

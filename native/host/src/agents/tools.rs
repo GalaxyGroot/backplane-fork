@@ -1,0 +1,751 @@
+//! The MCP tools that act on threads, and answering an ask.
+use super::{lines::{hub_id, s as sv}, mcp::{self, fail}, now_s, Agents};
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+
+/// Wait.clamp: how many seconds a thread_wait lasts: at least one, at most ten minutes
+pub fn wait_clamp(ms: u64) -> u64 { if ms < 1000 { 1 } else if ms > 600000 { 600 } else { ms / 1000 } }
+const NOT_HERE: &str = "that thread is not in this project";
+
+#[derive(Clone)]
+pub(super) struct ListRow {
+    pub id: String,
+    pub project: String,
+    pub title: String,
+    pub provider: String,
+    pub model: String,
+    pub turn: String,
+    pub activity: u64,
+    pub pending: u64,
+}
+impl ListRow {
+    pub(super) fn from_meta(id: &str, t: &crate::model::ThreadMeta) -> Self {
+        Self {
+            id: id.to_string(),
+            project: t.project.clone(),
+            title: t.title.clone(),
+            provider: t.provider.clone(),
+            model: t.model.clone(),
+            turn: t.turn.clone(),
+            activity: t.activity,
+            pending: t.pending,
+        }
+    }
+}
+
+pub(crate) struct ThreadsJsonSnap {
+    parent_hits: Vec<(usize, String)>,
+    asks_flags: crate::state::FastMap<String, u8>,
+    bg_map: crate::state::FastMap<String, String>,
+    watch_map: crate::state::FastMap<String, String>,
+}
+
+const ASK_FLAG_APPROVAL: u8 = 1;
+const ASK_FLAG_INPUT: u8 = 2;
+
+/// Lock-hold phase of `threads_json`: extracts sparse parent overrides and tiny `asks`/`bg`/`watch`
+/// maps in a single pass over `rows`, avoiding per-row snapshot Vec allocations and 14k sparse map probes under `agents.world`.
+pub(crate) fn threads_json_lock_snap(w: &super::world::World, rows: &mut [ListRow]) -> ThreadsJsonSnap {
+    let mut asks_flags: crate::state::FastMap<String, u8> = Default::default();
+    for a in w.asks.values() {
+        let bit = if a.kind == "approval" {
+            ASK_FLAG_APPROVAL
+        } else if matches!(a.kind.as_str(), "input" | "plan" | "browser") {
+            ASK_FLAG_INPUT
+        } else {
+            0
+        };
+        if bit != 0 {
+            if let Some(entry) = asks_flags.get_mut(a.thread.as_str()) {
+                *entry |= bit;
+            } else {
+                asks_flags.insert(a.thread.clone(), bit);
+            }
+        }
+    }
+    let copy_sparse = |src: &std::collections::HashMap<String, String>, rows: &[ListRow]| -> crate::state::FastMap<String, String> {
+        if src.is_empty() {
+            return Default::default();
+        }
+        if rows.len() > src.len() {
+            let mut m = crate::state::FastMap::with_capacity_and_hasher(src.len(), Default::default());
+            for (k, v) in src {
+                m.insert(k.clone(), v.clone());
+            }
+            m
+        } else {
+            let mut m: crate::state::FastMap<String, String> = Default::default();
+            for r in rows {
+                if let Some(v) = src.get(&r.id) {
+                    m.insert(r.id.clone(), v.clone());
+                }
+            }
+            m
+        }
+    };
+    let bg_map = copy_sparse(&w.bg_nonempty, rows);
+    let watch_map = copy_sparse(&w.watch_nonempty, rows);
+    let has_parents = !w.parents.is_empty();
+    let has_parent_ov = !w.parent_overrides.is_empty();
+    let mut parent_hits: Vec<(usize, String)> = Vec::new();
+
+    for (i, r) in rows.iter_mut().enumerate() {
+        let Some(wt) = w.threads.get(&r.id) else { continue };
+        if wt.model != r.model {
+            r.model = wt.model.clone();
+        }
+        if !wt.deleted && (has_parents || has_parent_ov) {
+            let p_ref = if has_parent_ov {
+                w.parent_overrides.get(&r.id).or_else(|| w.parents.get(&r.id))
+            } else {
+                w.parents.get(&r.id)
+            };
+            if let Some(p_ref) = p_ref {
+                if !p_ref.is_empty()
+                    && p_ref != &r.id
+                    && w.threads.get(p_ref).is_some_and(|x| !x.deleted && x.project == r.project)
+                {
+                    parent_hits.push((i, p_ref.clone()));
+                }
+            }
+        }
+    }
+    ThreadsJsonSnap { parent_hits, asks_flags, bg_map, watch_map }
+}
+
+pub(crate) fn finalize_threads_json(rows: Vec<ListRow>, mut snap: ThreadsJsonSnap) -> Vec<Value> {
+    let mut out = Vec::with_capacity(rows.len());
+    let mut pi = 0usize;
+    let has_asks = !snap.asks_flags.is_empty();
+    let has_bg = !snap.bg_map.is_empty();
+    let has_watch = !snap.watch_map.is_empty();
+    for (i, r) in rows.into_iter().enumerate() {
+        let parent = if pi < snap.parent_hits.len() && snap.parent_hits[pi].0 == i {
+            let s = std::mem::take(&mut snap.parent_hits[pi].1);
+            pi += 1;
+            s
+        } else {
+            String::new()
+        };
+        let bg_raw = if has_bg { snap.bg_map.get(r.id.as_str()).map(String::as_str) } else { None };
+        let watch_raw = if has_watch { snap.watch_map.get(r.id.as_str()).map(String::as_str) } else { None };
+        let (busy, titles) = match (bg_raw, watch_raw) {
+            (None, None) => (0, Vec::new()),
+            (bg, watch) => {
+                let work_rows: Vec<String> = super::bg::lines(bg.unwrap_or(""))
+                    .into_iter()
+                    .chain(super::bg::lines(watch.unwrap_or("")))
+                    .collect();
+                let b = work_rows.len();
+                let ti = work_rows.iter().map(|l| super::bg::work_title(l)).collect();
+                (b, ti)
+            }
+        };
+        let flags = if has_asks { snap.asks_flags.get(r.id.as_str()).copied().unwrap_or(0) } else { 0 };
+        let has_approval = (flags & ASK_FLAG_APPROVAL) != 0;
+        let has_input = (flags & ASK_FLAG_INPUT) != 0;
+        let phase = if r.pending > 0 || has_approval { "approval" }
+            else if has_input { "input" }
+            else {
+                match r.turn.as_str() {
+                    "running" => "working",
+                    "failed" => "failed",
+                    _ if busy > 0 => "monitoring",
+                    "completed" => "complete",
+                    "interrupted" => "stopped",
+                    _ => "idle",
+                }
+            };
+        out.push(json!({"id":r.id,"project":r.project,"title":r.title,"provider":r.provider,"model":r.model,"turn":r.turn,"activity":r.activity,"parent":parent,"phase":phase,"waiting":busy,"work":titles}));
+    }
+    out
+}
+
+impl Agents {
+    pub fn seq_n(&self) -> u64 { self.seq() }
+    pub fn gen_of(&self, thread: &str) -> Option<String> { self.gens.lock().unwrap().get(thread).cloned() }
+    pub fn set_gen(&self, thread: &str, gen: &str) { self.gens.lock().unwrap().insert(thread.into(), gen.into()); }
+    pub async fn commit_events(&self, ev: Vec<Value>) { if let Err(e) = self.hub.commit_many(&ev).await { self.stats.commit_errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed); eprintln!("agents: could not write {} events: {e:#}", ev.len()) } }
+
+    async fn same_project(&self, a: &str, b: &str) -> bool { if crate::net::far::is(a) { return true } /* a thread of another of the owner's machines (net/rpc.rs vouched for the link) */ if let Some(m) = self.mailroom() { if let Some(v) = m.reach(a, b).await { return v } } let w = self.world().await; match (w.threads.get(a), w.threads.get(b)) { (Some(x), Some(y)) => !y.deleted && x.project == y.project, _ => false } }
+
+    /// Mcp.phase: approval > input > by the turn (tasks and owned work are not ported).
+    async fn phase(&self, th: &str, turn: &str, pending: u64) -> &'static str {
+        let w = self.world().await; let on = |k: &str| w.asks.values().any(|a| a.thread == th && a.kind == k); let busy = w.work(th).0;
+        if pending > 0 || on("approval") { "approval" } else if on("input") || on("plan") || on("browser") { "input" }
+        else { match turn { "running" => "working", "failed" => "failed", _ if busy > 0 => "monitoring", "completed" => "complete", "interrupted" => "stopped", _ => "idle" } }
+    }
+    /// Mcp.thread_json.w (without `parent`: the JS binary the fixtures come from does not write it)
+    pub(super) async fn thread_json(&self, id: &str) -> Option<Value> {
+        let m = self.hub.model().await; let t = m.threads.get(id)?.clone(); drop(m);
+        let phase = self.phase(id, &t.turn, t.pending).await;
+        let parent = { let w = self.world().await; let p = w.tree_raw(id); // Tree.raw: a link to a live thread of the same project, never to itself
+            if !p.is_empty() && p != id && w.threads.get(&p).map_or(false, |x| !x.deleted && x.project == t.project) && w.threads.get(id).map_or(false, |x| !x.deleted) { p } else { String::new() } };
+        let (busy, titles, model) = { let w = self.world().await; let (b, ti) = w.work(id); (b, ti, w.threads.get(id).map_or(t.model.clone(), |x| x.model.clone())) }; // the model as the agents run it: a model picked alone is a ModesSet, which the hub's model does not fold
+        Some(json!({"id":id,"project":t.project,"title":t.title,"provider":t.provider,"model":model,"turn":t.turn,"activity":t.activity,"parent":parent,"phase":phase,"waiting":busy,"work":titles}))
+    }
+
+    /// Batched `thread_json` for `tool_list` and `list_for_far`: takes ONE `agents.world` lock,
+    /// extracts only sparse overrides (`parent_hits`, tiny `bg_nonempty`/`watch_nonempty`/`asks` maps)
+    /// without allocating a per-row snapshot Vec or probing sparse maps 14k times under lock,
+    /// drops `agents.world` immediately, and materializes work lines + JSON completely off-lock.
+    pub(super) async fn threads_json(&self, mut rows: Vec<ListRow>) -> Vec<Value> {
+        if rows.is_empty() { return vec![] }
+        let snap = {
+            let w = self.world().await;
+            threads_json_lock_snap(&w, &mut rows)
+        };
+        finalize_threads_json(rows, snap)
+    }
+
+    pub async fn tool_caps(&self, thread: &str) -> (bool, Value) {
+        let me = self.thread_json(thread).await.map(|mut v| { v.as_object_mut().map(|o| { o.remove("parent"); o.remove("phase"); o.remove("waiting"); o.remove("work"); }); v }).unwrap_or(Value::Null);
+        (true, json!({"providers":self.host.models,"maxDepth":3,"thread":me,"depth":0}))
+    }
+    pub async fn tool_list(&self, thread: &str, args: &Value) -> (bool, Value) {
+        let project = { let w = self.world().await; match w.threads.get(thread) { Some(t) => t.project.clone(), None => return fail(NOT_HERE) } };
+        let bot = match self.mailroom() {
+            Some(m) => m.reach(thread, thread).await == Some(true),
+            None => false,
+        };
+        self.thread_page(thread, (!bot).then_some(project.as_str()), args).await
+    }
+
+    /// Local and paired-machine listings share ordering, filtering and response
+    /// limits. Only the caller decides scope. A missing project means all projects.
+    /// Settled and archived threads that own no work are left out unless `settled`
+    /// is true: `hidden` counts those the filters would otherwise have matched.
+    pub(super) async fn thread_page(&self, caller: &str, project: Option<&str>, args: &Value) -> (bool, Value) {
+        let page = mcp::page::Page::new(args);
+        let query = sv(args, "query").trim().to_lowercase();
+        let turn = sv(args, "turn").trim();
+        let scope = |id: &str, t: &crate::model::ThreadMeta| {
+            !t.deleted && project.map_or(!t.project.is_empty(), |p| t.project == p)
+                && (!caller.is_empty() || !crate::state::is_mail_run_id(id))
+        };
+        // The mailroom filters IDs before counting or selecting a page. Never
+        // await its lock while holding the model, or reveal hidden matches.
+        let visible = if let Some(room) = self.mailroom() {
+            let ids = {
+                let m = self.hub.model().await;
+                m.threads.iter().filter(|(id, t)| scope(id, t)).map(|(id, _)| id.clone()).collect()
+            };
+            Some(room.filter_visible(caller, ids).await)
+        } else { None };
+        // Read before the model: the two locks are never held together.
+        let resting: std::collections::HashSet<String> = if args["settled"] == true { Default::default() } else {
+            let w = self.world().await;
+            w.threads.iter().filter(|(id, t)| (t.settled || t.archived) && project.map_or(true, |p| t.project == p)
+                && !w.bg_nonempty.contains_key(*id) && !w.watch_nonempty.contains_key(*id)).map(|(id, _)| id.clone()).collect()
+        };
+        let (total, hidden, rows) = {
+            let m = self.hub.model().await;
+            let mut hits: Vec<_> = match &visible {
+                Some(ids) => ids.iter().filter_map(|id| m.threads.get(id).map(|t| (id, t))).collect(),
+                None => m.threads.iter().filter(|(id, _)| !crate::state::is_mail_run_id(id)).collect(),
+            };
+            hits.retain(|(id, t)| scope(id, t) && (turn.is_empty() || turn == t.turn)
+                && (query.is_empty() || id.to_lowercase().contains(&query) || t.title.to_lowercase().contains(&query)));
+            let matched = hits.len();
+            hits.retain(|(id, t)| t.turn == "running" || t.pending > 0 || !resting.contains(*id));
+            let total = hits.len();
+            // Partition at both page boundaries. Only sort and clone the selected metadata.
+            let cmp = |a: &(&String, &crate::model::ThreadMeta), b: &(&String, &crate::model::ThreadMeta)| {
+                b.1.activity.cmp(&a.1.activity).then_with(|| a.0.cmp(b.0))
+            };
+            let start = page.offset.min(total);
+            if start > 0 && start < total { hits.select_nth_unstable_by(start, cmp); }
+            let window = &mut hits[start..];
+            if window.len() > page.limit { window.select_nth_unstable_by(page.limit, cmp); }
+            let end = window.len().min(page.limit);
+            let window = &mut window[..end];
+            window.sort_unstable_by(cmp);
+            (total, matched - total, window.iter().map(|(id, t)| ListRow::from_meta(id, t)).collect())
+        };
+        let rows = self.threads_json(rows).await;
+        let mut body = page.answer("threads", total, rows, |row| json!({
+            "id":row["id"], "turn":row["turn"], "phase":row["phase"], "waiting":row["waiting"],
+            "title":sv(row, "title").chars().take(160).collect::<String>(), "truncated":true
+        }));
+        if hidden > 0 { body["hidden"] = json!(hidden) }
+        (true, body)
+    }
+    pub async fn tool_read(&self, thread: &str, a: &Value) -> (bool, Value) {
+        let target = sv(a, "threadId"); if !self.same_project(thread, target).await { return fail(NOT_HERE) }
+        let limit = a.get("limit").and_then(|l| l.as_u64().or_else(|| l.as_str().and_then(|s| s.parse().ok()))).unwrap_or(40).min(1000) as usize;
+        let max_bytes = a.get("maxBytes").and_then(|l| l.as_u64().or_else(|| l.as_str().and_then(|s| s.parse().ok()))).unwrap_or(160 * 1024).clamp(1024, 192 * 1024) as usize;
+        let mut rows: Vec<crate::model::Row> = vec![]; let mut before = 0u64;
+        while rows.len() < limit {
+            let page = match self.hub.page(target, before, 32).await { Ok(p) => p, Err(_) => break };
+            if page.rows.is_empty() { break }
+            let oldest = page.rows.iter().map(|r| r.ord).min().unwrap_or(0); rows.extend(page.rows.into_iter().filter(|r| before == 0 || r.ord < before));
+            if oldest <= 1 || page.below == 0 { break } before = oldest;
+        }
+        rows.sort_by_key(|r| r.seq); rows.dedup_by_key(|r| r.seq); let skip = rows.len().saturating_sub(limit);
+        let status = self.thread_json(target).await.unwrap_or(Value::Null);
+        let overhead = status.to_string().len() + target.len() + 64;
+        let budget = max_bytes.saturating_sub(overhead);
+        let mut kept: Vec<Value> = vec![];
+        let mut used = 0usize;
+        let mut truncated = false;
+        let mut all_entries: Vec<Value> = rows.into_iter().skip(skip).map(|r| if r.kind == "msg" { json!({"kind":"message","role":r.role,"text":r.text,"at":r.at}) } else { json!({"kind":"activity","tone":r.role,"tool":r.akind,"summary":r.text,"at":r.at}) }).collect();
+        while let Some(mut entry) = all_entries.pop() {
+            let sz = entry.to_string().len() + 1;
+            if kept.is_empty() && sz > budget {
+                let field = if entry.get("text").and_then(Value::as_str).is_some() { "text" } else { "summary" };
+                if let Some(s) = entry.get(field).and_then(Value::as_str).map(str::to_string) {
+                    let mut lo = 0usize;
+                    let mut hi = s.len();
+                    let mut best = String::from("… [truncated]");
+                    while lo <= hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let mut cut = mid;
+                        while cut > 0 && !s.is_char_boundary(cut) { cut -= 1; }
+                        let cand = format!("{}… [truncated]", &s[..cut]);
+                        entry[field] = json!(cand);
+                        if entry.to_string().len() + 1 <= budget {
+                            best = cand;
+                            lo = mid + 1;
+                        } else if mid == 0 {
+                            break;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    entry[field] = json!(best);
+                }
+                truncated = true;
+                used = entry.to_string().len() + 1;
+                kept.push(entry);
+                break;
+            }
+            if !kept.is_empty() && used + sz > budget {
+                truncated = true;
+                break;
+            }
+            used += sz;
+            kept.push(entry);
+        }
+        kept.reverse();
+        let mut out = json!({"threadId":target,"status":status,"entries":kept});
+        if truncated { out["truncated"] = json!(true); }
+        (true, out)
+    }
+    pub async fn tool_send(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
+        let target = sv(a, "threadId"); let text = if sv(a, "text").trim().is_empty() { sv(a, "message") } else { sv(a, "text") };
+        if text.trim().is_empty() { return fail("thread_send needs a non-empty `text` (the message); nothing was sent") }
+        let to_uber = match self.mailroom() { Some(m) => m.chat_is(target).await, None => false }; // Lr.may: any thread may write to the uberbot's own
+        if !to_uber && !self.same_project(thread, target).await { return fail(NOT_HERE) }
+        // `_msg`: the id a linked machine gave a send it may post again (its answer lost): the same message, taken once (Hub.dup)
+        let given = sv(a, "_msg"); let msg = if !given.is_empty() && given.len() <= 64 && given.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { format!("t:{thread}:{given}") } else { format!("t:{thread}:{}", hub_id("m", now_s(), self.seq())) };
+        match self.inbound("user", target, &msg, text, (format!("thread:{thread}"), "thread".into(), String::new()), vec![]).await { Ok(()) => (true, json!({"threadId":target,"state":"sent"})), Err(e) => fail(&e) }
+    }
+    pub async fn tool_update(&self, thread: &str, a: &Value) -> (bool, Value) {
+        let target = if sv(a, "threadId").is_empty() { thread } else { sv(a, "threadId") };
+        if crate::net::far::is(target) { return fail("name the thread (threadId)") }
+        if !self.same_project(thread, target).await { return fail(NOT_HERE) }
+        if a.get("provider").is_some() || a.get("model").is_some() || a.get("effort").is_some() { return self.tool_update_provider(thread, target, a).await }
+        if a.get("account").is_some() { if a.get("title").is_some() || a.get("report").is_some() || a.get("parent").is_some() { return fail("account cannot be combined with title, report or parent") } return self.tool_update_account(thread, target, a).await }
+        // pinned: the sidebar's Pin and Unpin (thread.pin / thread.unpin); alone, like account
+        if let Some(pv) = a.get("pinned") {
+            let on = match pv { Value::Bool(b) => *b, Value::String(v) if v == "true" => true, Value::String(v) if v == "false" => false, _ => return fail("pinned is true or false") };
+            if a.get("title").is_some() || a.get("report").is_some() || a.get("parent").is_some() { return fail("pinned cannot be combined with title, report or parent") }
+            let (was, keyed) = pin_state(target);
+            if was != on { let now = now_s(); let mut ev = vec![json!({"$":"ThreadPinned","id":target,"pinned":on,"at":now})];
+                if on && keyed { ev.push(json!({"$":"ThreadOrdered","id":target,"section":"pinned","key":"","at":now})) }
+                self.commit_events(ev).await; }
+            return (true, json!({"threadId":target,"pinned":on}))
+        }
+        // parent alone: Hub.thread_parent, as the sidebar's move (thread.reparent / thread.detach): empty detaches; the title is left alone
+        if let Some(pv) = a.get("parent") {
+            if a.get("title").is_some() || a.get("report").is_some() { return fail("parent cannot be combined with title or report") }
+            let Some(parent) = pv.as_str().map(str::trim) else { return fail("parent is a thread id, or empty for top level") };
+            if !parent.is_empty() {
+                let w = self.world().await;
+                let live = |id: &str| w.threads.get(id).filter(|t| !t.deleted);
+                let (Some(t), Some(p)) = (live(target), live(parent)) else { return fail("parent must be a live conversation in the same project") };
+                if parent == target || t.project != p.project { return fail("parent must be a live conversation in the same project") }
+                let mut cur = parent.to_string(); // the new ancestry never comes back to the thread (at most 64 deep)
+                for _ in 0..64 { if cur.is_empty() { break } if cur == target { return fail("that parent would make a cycle") } cur = w.tree_raw(&cur) }
+                if !cur.is_empty() { return fail("that parent would make a cycle") }
+            }
+            let now = now_s(); let mut ev = vec![json!({"$":"ThreadParentSet","id":target,"parent":parent,"at":now})];
+            if !parent.is_empty() { ev.push(json!({"$":"SettingSet","key":format!("thread.tree.{parent}"),"value":"1","at":now})) } // its parent opens, so the moved row shows
+            self.commit_events(ev).await;
+            return (true, json!({"threadId":target,"parent":parent}))
+        }
+        let title = sv(a, "title").trim().to_string();
+        let flag = match a.get("report") { Some(Value::Bool(b)) => Some(*b), Some(Value::String(v)) if v == "true" => Some(true), Some(Value::String(v)) if v == "false" => Some(false), _ => None };
+        if let (Some(on), true) = (flag, title.is_empty()) { // Mcp.report.k: a launched thread's reports turned off or on (its launcher stays)
+            let by = self.world().await.launched.get(target).map(|x| x.0.clone()).unwrap_or_default();
+            if by.is_empty() { return fail("nobody launched that thread, so it has no reports to change") }
+            self.commit_events(vec![json!({"$":"ThreadLaunched","id":target,"by":by,"report":on,"at":now_s()})]).await;
+            return (true, json!({"threadId":target,"report":on}))
+        } if title.is_empty() { // regenerate: the title model writes a new one from the conversation; a title the person typed is kept unless `force` is true
+            let force = matches!(a.get("force"), Some(Value::Bool(true)));
+            return match self.retitle(target, None, force).await { Ok(t) => (true, json!({"threadId":target,"title":t})), Err(e) => fail(&e) } }
+        self.commit_events(vec![json!({"$":"ThreadRenamed","id":target,"title":title,"at":now_s()})]).await;
+        (true, json!({"threadId":target,"title":title}))
+    }
+    /// thread_update {provider?, model?, account?}: the person's own switch (`thread.provider`), between turns. The conversation is kept as a switch
+    /// by hand or by the fallback chain keeps it: the new provider gets what it has not seen with the next message. A choice made this way is the
+    /// thread's own from then on (the chain's bookkeeping is cleared, so it is not moved back up by itself). Answers the saved status.
+    async fn tool_update_provider(&self, thread: &str, target: &str, a: &Value) -> (bool, Value) {
+        if a.get("title").is_some() || a.get("report").is_some() || a.get("parent").is_some() || a.get("pinned").is_some() { return fail("provider and model cannot be combined with title, report, parent or pinned") }
+        let (from, was_model, running) = { let w = self.world().await; match w.threads.get(target) { Some(t) => (t.provider.clone(), t.model.clone(), w.running(target)), None => return fail("No such thread.") } };
+        let to = { let p = sv(a, "provider").trim().to_lowercase(); if p.is_empty() { from.clone() } else { p } };
+        if to != "claude" && super::providers::driver(&to).is_none() { return fail(&format!("{to} is not a provider this hub runs (orchestrator_capabilities lists them)")) }
+        let raw_model = match a.get("model") { Some(Value::String(m)) => m.trim().to_string(), Some(Value::Null) | None => if to == from { was_model.clone() } else { String::new() }, Some(_) => return fail("model is a string (empty for the provider's default)") };
+        // a model named loosely ("sol6.2medium") is the one exact id it matches, its trailing word the effort (settings/model_find.rs)
+        let given = matches!(a.get("model"), Some(Value::String(m)) if !m.trim().is_empty());
+        let (raw_model, effort) = if !given && sv(a, "effort").trim().is_empty() { (raw_model, String::new()) } else {
+            match crate::settings::model_find::resolve(&crate::settings::models::info_value(), &to, if given { &raw_model } else { "" }, sv(a, "effort")) {
+                Ok(f) => (if given { f.model } else { raw_model }, f.effort), Err(e) => return fail(&e) } };
+        let model = crate::settings::models::sanitize_model_now(&to, &raw_model);
+        if running { return fail(if target == thread { "a thread's provider and model change between turns, and this is its turn: ask from another thread, or the person, once it ends" } else { "a provider changes between turns: that thread is running; thread_interrupt it first, or wait for its turn to end" }) }
+        if to != from || model != was_model {
+            let Some(h) = self.hub.rpc_for("thread.provider") else { return fail("switching providers is not available") };
+            let r = h.call(&self.hub, &crate::api::Caller { gen: "agents".into(), client: 0 }, &json!(0), "thread.provider", &json!({"thread":target,"provider":to,"model":model})).await.into_iter().next().unwrap_or(Value::Null);
+            if r["ok"] != true { return fail(r["error"].as_str().unwrap_or("the provider could not be changed")) }
+        }
+        if !effort.is_empty() {
+            let Some(h) = self.hub.rpc_for("thread.effort") else { return fail("setting the effort is not available") };
+            let _ = h.call(&self.hub, &crate::api::Caller { gen: "agents".into(), client: 0 }, &json!(0), "thread.effort", &json!({"thread":target,"effort":effort})).await;
+        }
+        let mut out = self.thread_json(target).await.unwrap_or(Value::Null); out["threadId"] = json!(target);
+        if a.get("account").is_some() { // the account is the new provider's, chosen as thread_update {account} alone chooses one
+            let (ok, v) = self.tool_update_account(thread, target, a).await;
+            if !ok { let e = v["error"].as_str().unwrap_or("the account could not be selected"); return fail(&format!("now on {to}{}, but the account was not changed: {e}", if model.is_empty() { String::new() } else { format!(" ({model})") })) }
+            out["account"] = v["account"].clone();
+        }
+        (true, out)
+    }
+    pub async fn tool_interrupt(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
+        let target = sv(a, "threadId"); if !self.same_project(thread, target).await { return fail(NOT_HERE) }
+        if !self.world().await.running(target) { return (true, json!({"threadId":target,"state":"not running"})) }
+        self.stopped_by.lock().unwrap().insert(target.to_string(), thread.to_string()); // Launch.tell: a launcher that stops its own thread is not told
+        let r = self.interrupt(target).await; if let Some(m) = self.mailroom() { m.stopping(target).await } /* Run.queue.hold */ match r { Ok(()) => (true, json!({"threadId":target,"state":"interrupted"})), Err(e) => { self.stopped_by.lock().unwrap().remove(target); fail(&e) } } // an interrupt that failed leaves no mark: the thread's next real end is reported
+    }
+    /// The Settle button for an agent: this thread (or another of the project) is settled, as `thread.settle` does.
+    pub async fn tool_settle(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
+        let target = if sv(a, "threadId").is_empty() { thread } else { sv(a, "threadId") };
+        if crate::net::far::is(target) { return fail("name the thread (threadId)") }
+        if !self.same_project(thread, target).await { return fail(NOT_HERE) }
+        if pin_state(target).0 { return fail("the person pinned that thread, so it stays where it is; thread_update {pinned: false} first if they asked to settle it") }
+        self.commit_events(vec![json!({"$":"ThreadSettled","id":target,"manual":true,"at":now_s()})]).await;
+        // another thread is stopped as the person's Settle stops it (its turn, its agent process); the caller's own turn ends by itself
+        if target != thread {
+            if self.world().await.running(target) { self.stopped_by.lock().unwrap().insert(target.to_string(), thread.to_string()); let _ = self.interrupt(target).await; if let Some(m) = self.mailroom() { m.stopping(target).await } }
+            let _ = self.stop(target).await;
+        }
+        self.settle_work(target).await;
+        (true, json!({"threadId":target,"settled":true}))
+    }
+    pub async fn tool_wait(&self, thread: &str, a: &Value) -> (bool, Value) {
+        let target = sv(a, "threadId"); if !self.same_project(thread, target).await { return fail(NOT_HERE) }
+        let end = tokio::time::Instant::now() + if a.get("_now").and_then(Value::as_bool).unwrap_or(false) { Duration::ZERO } else { Duration::from_secs(wait_clamp(a.get("timeoutMs").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(30000))) };
+        loop {
+            let (running, (busy, titles)) = { let w = self.world().await; (w.running(target), w.work(target)) }; let done = !running && busy == 0; // Mcp.done.w: nothing out of hand either
+            if done || tokio::time::Instant::now() >= end {
+                let last = self.last_reply(target).await; let turn = self.hub.model().await.threads.get(target).map(|t| t.turn.clone()).unwrap_or_default();
+                return (true, json!({"threadId":target,"turn":turn,"done":done,"waiting":busy,"work":titles,"lastReply":last.chars().take(8000).collect::<String>()}))
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    async fn last_reply(&self, target: &str) -> String {
+        let page = self.hub.page(target, 0, 32).await.ok();
+        page.and_then(|p| p.rows.into_iter().filter(|r| r.kind == "msg" && r.role == "assistant" && r.thread == target).max_by_key(|r| r.seq)).map(|r| r.text).unwrap_or_default()
+    }
+
+    /// Rules.refusal for a tool call by this thread: the rules that apply, the person's newest message in the thread. "" lets it through.
+    pub async fn rule_refusal(self: &Arc<Self>, thread: &str, tool: &str) -> String {
+        if tool.is_empty() { return String::new() }
+        let (project, bot, rm) = {
+            let w = self.world().await;
+            (
+                w.threads.get(thread).map(|t| t.project.clone()).unwrap_or_default(),
+                w.bot(thread).to_string(),
+                w.rules.clone(),
+            )
+        };
+        let rules = super::rules::rules_for(&rm, &bot, &project);
+        if !rules.iter().any(|o| o.get("enforce").and_then(Value::as_bool).unwrap_or(false)) { return String::new() }
+        let page = self.hub.page(thread, 0, 64).await.ok();
+        let last = page.and_then(|p| p.rows.into_iter().filter(|r| r.kind == "msg" && r.role == "user" && r.thread == thread).max_by_key(|r| r.seq)).map(|r| r.text).unwrap_or_default();
+        super::rules::refusal(&rules, tool, &last)
+    }
+
+    /// Hub.answer: the person answers an ask. It closes once; a parked agent request gets its reply; a plan answered "implement" leaves plan mode and asks for the work.
+    pub async fn answer(self: &Arc<Self>, ask: &str, answer: &str) -> Result<(), String> {
+        let a = { let w = self.world().await; w.asks.get(ask).cloned() };
+        let Some(a) = a else { return Ok(()) }; // ask_closes_once: an ask already closed (or never opened) changes nothing
+        if a.kind == "approval" && !["accept", "session", "decline", "deny"].contains(&answer) && !(a.tool == crate::settings::proposal::TOOL && crate::settings::proposal::answer_ok(answer)) { return Err(format!("\"{answer}\" is not an answer to an approval: use accept, session or decline")) } // not silently a decline: the ask stays open
+        if a.kind == "browser" && a.tool == "task_pause" { if let Some(d) = crate::term::driver::get(&self.hub) { d.answered(ask, answer).await; } } // the paused task tool waits for this answer
+        if crate::files::rv::checks_answer(&self.hub.cfg.home.to_string_lossy(), ask, answer) { // Checks.answer.k: a project's own checks ask closes with no "answer" activity
+            let pend = self.pending_ev(&a.thread, 0, ask, now_s()).await; self.commit_events(vec![json!({"$":"AskClosed","id":ask,"answer":answer,"at":now_s()}), pend]).await;
+            if let Some(p) = self.parked.lock().unwrap().remove(ask) { let _ = p.tx.send(answer.to_string()); }
+            return Ok(())
+        }
+        let (now, th) = (now_s(), a.thread.clone());
+        if a.tool == super::snapguard::GIT_TOOL { return self.git_answer(ask, &th, answer).await } // #1163: git missing, Install Git
+        if a.tool == super::snapguard::RESTORE_TOOL { return self.restore_answer(ask, &th, answer).await } // #1163: restore to before a turn, or keep it
+        if a.tool == crate::mcpx::tools::TOOL { return crate::mcpx::tools::answer(self, ask, &th, &a.options, answer).await } // Settings > MCP: an agent's server change, confirmed or not
+        if let Some(sid) = a.tool.strip_prefix("mcp_oauth:") {
+            if let Some(m) = crate::mcpx::svc::get() {
+                if answer.eq_ignore_ascii_case("cancel") || answer.eq_ignore_ascii_case("decline") || answer.is_empty() {
+                    m.dismiss_auth_ask(sid, ask).await;
+                } else {
+                    let _ = m.start_oauth(sid, crate::mcpx::oauth::CallbackMode::Loopback).await;
+                }
+            }
+            return Ok(());
+        }
+        if a.tool == crate::skillx::tools::TOOL { return crate::skillx::tools::answer(self, ask, &th, &a.options, answer).await } // Settings > Skills: a scripted skill change, confirmed or not
+        if a.tool == crate::settings::proposal::TOOL { return { let open: Vec<(String, String)> = self.world().await.asks.iter().filter(|(_, k)| k.tool == crate::settings::proposal::TOOL).map(|(i, k)| (i.clone(), k.options.clone())).collect(); crate::settings::proposal::answer_ask(self, ask, &th, &a.options, answer, now, &open).await } } // settings lane: Settings.answer
+        if a.tool == crate::settings::order::PICK_TOOL { // the list of what would be ordered: a tap flips an item and the card is drawn again; anything else answers it
+            use crate::settings::order as od;
+            let ans = answer.trim();
+            let off_now = { let w = self.world().await; w.setting(&od::pick_key(ask)).to_string() };
+            if let Some(i) = od::pick_toggle(ans) { self.commit_events(vec![json!({"$":"SettingSet","key":od::pick_key(ask),"value":od::pick_flip(&off_now, i),"at":now_s()})]).await; return Ok(()) }
+            let items: Vec<&str> = a.options.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect();
+            let added = if ans == "go" { "" } else { ans };
+            let text = od::pick_answer(&items, &od::pick_off(&off_now), added);
+            let pend = self.pending_ev(&th, 0, ask, now).await;
+            self.commit_events(vec![json!({"$":"AskClosed","id":ask,"answer":text,"at":now}), json!({"$":"SettingSet","key":od::pick_key(ask),"value":"","at":now}), pend]).await;
+            return self.deliver(&th, &hub_id("m", now, self.seq()), &text, None, vec![]).await
+        }
+        if a.tool.starts_with("order_ask") { // Hub.answer.order: it parks nothing: the answer is the person's message, which starts (or queues) the agent's turn however long they took
+            let pend = self.pending_ev(&th, 0, ask, now).await; self.commit_events(vec![json!({"$":"AskClosed","id":ask,"answer":answer,"at":now}), pend]).await;
+            return self.deliver(&th, &hub_id("m", now, self.seq()), crate::settings::order::answer_text(answer), None, vec![]).await
+        }
+        // Structured multi-select input asks (`ask_user`, `AskUserQuestion`, `ask_question`, `request_user_input`):
+        // `toggle:<idx>` updates the selection without closing; `submit` / `submit:<extra>` resolves and closes.
+        let mut resolved_answer = answer.to_string();
+        let mut clear_sel_key = false;
+        if a.kind == "input" {
+            if let Some(spec) = super::ask::parse_stored(&a.options) {
+                if spec.multi {
+                    let skey = super::ask::sel_key(ask);
+                    let sel_now = { let w = self.world().await; w.setting(&skey).to_string() };
+                    if let Some(idx) = super::ask::sel_toggle(answer) {
+                        if idx < spec.choices.len() {
+                            self.commit_events(vec![json!({"$":"SettingSet","key":skey,"value":super::ask::sel_flip(&sel_now, idx),"at":now})]).await;
+                        }
+                        return Ok(());
+                    }
+                    if answer == "submit" || answer.starts_with("submit:") {
+                        let extra = answer.strip_prefix("submit:").unwrap_or("");
+                        resolved_answer = super::ask::sel_submit_answer(&spec.choices, &super::ask::sel_indices(&sel_now), extra);
+                        if resolved_answer.is_empty() {
+                            return Ok(());
+                        }
+                        clear_sel_key = true;
+                    } else if !sel_now.is_empty() {
+                        clear_sel_key = true;
+                    }
+                }
+            }
+        }
+        let answer = resolved_answer.as_str();
+        // Reserve space before closing a provider request. If the actor has gone
+        // away, leave the card intact instead of losing the verdict to try_send.
+        let target = self.driver_asks.lock().unwrap().get(ask).cloned();
+        let permit = if let Some(thread) = target {
+            let p = self.actor(&thread).reserve_owned().await.map_err(|_| "The agent stopped".to_string())?;
+            if !self.driver_asks.lock().unwrap().contains_key(ask) { return Ok(()) }
+            Some(p)
+        } else { None };
+        let implement = a.kind == "plan" && answer == "implement";
+        let revise = if a.kind == "plan" { answer.strip_prefix("revise:").map(str::trim).map(str::to_string) } else { None };
+        if let Some(ref fb) = revise { if fb.is_empty() { return Err("Enter feedback to revise the plan.".to_string()) } }
+        let (t, had_once, had_ask_once) = {
+            let w = self.world().await;
+            (w.threads.get(&th).cloned(), !w.setting(&format!("plan.once.{th}")).is_empty(), !w.setting(&format!("plan.ask.once.{ask}")).is_empty())
+        };
+        let mut ev = vec![json!({"$":"AskClosed","id":ask,"answer":answer,"at":now})];
+        if clear_sel_key {
+            ev.push(json!({"$":"SettingSet","key":super::ask::sel_key(ask),"value":"","at":now}));
+        }
+        if a.kind == "plan" && had_ask_once {
+            ev.push(json!({"$":"SettingSet","key":format!("plan.ask.once.{ask}"),"value":"","at":now}));
+        }
+        if implement {
+            if let Some(t) = t {
+                let rt = if t.runtime.is_empty() { "full-access".to_string() } else { t.runtime.clone() };
+                let model = crate::settings::models::sanitize_model_now(&t.provider, &t.model);
+                ev.push(json!({"$":"ModesSet","id":th,"runtime":rt,"interaction":"default","model":model,"at":now}));
+            }
+            if had_once { ev.push(json!({"$":"SettingSet","key":format!("plan.once.{th}"),"value":"","at":now})) }
+            if !th.is_empty() { ev.push(json!({"$":"SettingSet","key":format!("plan.executing.{th}"),"value":"1","at":now})) }
+        } else if let Some(ref fb) = revise {
+            if let Some(t) = t {
+                let rt = if t.runtime.is_empty() { "full-access".to_string() } else { t.runtime.clone() };
+                let model = crate::settings::models::sanitize_model_now(&t.provider, &t.model);
+                ev.push(json!({"$":"ModesSet","id":th,"runtime":rt,"interaction":"plan","model":model,"at":now}));
+                if (had_ask_once || had_once) && !th.is_empty() {
+                    let flag = if t.turn == "running" { "2" } else { "1" };
+                    ev.push(json!({"$":"SettingSet","key":format!("plan.once.{th}"),"value":flag,"at":now}));
+                }
+            }
+            if !th.is_empty() { ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("k", now, self.seq()),"tone":"info","kind":"answer","summary":format!("Requested plan revision: {}", fb.chars().take(160).collect::<String>()),"at":now})) }
+        } else if a.kind == "plan" {
+            if !th.is_empty() { ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("k", now, self.seq()),"tone":"info","kind":"answer","summary":"Proposed plan dismissed","at":now})) }
+        } else if !th.is_empty() && (a.kind == "input" || a.kind == "approval") {
+            ev.push(json!({"$":"ActivityLogged","thread":th,"act":hub_id("k", now, self.seq()),"tone":"info","kind":"answer","summary":mcp::ans_line(&a.kind, &a.tool, &a.detail, answer),"at":now}))
+        }
+        let pend = self.pending_ev(&th, 0, ask, now).await; ev.push(pend);
+        if implement {
+            self.deliver(&th, &hub_id("m", now, self.seq()), "Implement the proposed plan.", None, ev).await?;
+        } else if let Some(fb) = revise {
+            self.deliver(&th, &hub_id("m", now, self.seq()), &format!("Revise the proposed plan based on this feedback:\n\n{fb}"), None, ev).await?;
+        } else {
+            self.commit_events(ev).await;
+        }
+        if let Some(p) = self.parked.lock().unwrap().remove(ask) { let _ = p.tx.send(answer.to_string()); }
+        if let Some(permit) = permit {
+            if self.driver_asks.lock().unwrap().remove(ask).is_some() {
+                permit.send(super::Cmd::Answer { ask: ask.to_string(), answer: answer.to_string() });
+            }
+        }
+        if a.tool == "order_quote" { crate::settings::order::answered(self, ask, &th, answer) } // the only thing that sends the files: the person's own Send
+        Ok(())
+    }
+}
+
+/// (pinned, has a place a drag gave it on the Pinned shelf), from the policies' fold; (false, false) before it is up
+fn pin_state(id: &str) -> (bool, bool) {
+    crate::statehost::policies().and_then(|p| p.with_state(|st| (st.threads.get(id).map_or(false, |t| t.pinned), st.order_keys.get(id).map_or(false, |k| !k.0.is_empty())))).unwrap_or((false, false))
+}
+
+#[cfg(test)]
+mod threads_json_tests {
+    use super::*;
+    use crate::agents::world::{Ask, World, T};
+
+    fn mk_row(id: &str, project: &str, model: &str, turn: &str, pending: u64) -> ListRow {
+        ListRow {
+            id: id.into(),
+            project: project.into(),
+            title: format!("Title {id}"),
+            provider: "claude".into(),
+            model: model.into(),
+            turn: turn.into(),
+            activity: 100,
+            pending,
+        }
+    }
+
+    #[test]
+    fn threads_json_lock_snap_and_finalize_parity() {
+        let mut w = World::default();
+        w.threads.insert("p".into(), T { project: "proj1".into(), model: "opus".into(), ..Default::default() });
+        w.threads.insert("c1".into(), T { project: "proj1".into(), model: "sonnet-override".into(), ..Default::default() });
+        w.threads.insert("c2".into(), T { project: "proj1".into(), model: "haiku".into(), ..Default::default() });
+        w.threads.insert("c3".into(), T { project: "proj1".into(), model: "opus".into(), ..Default::default() });
+        w.parents.insert("c1".into(), "p".into());
+        w.parents.insert("c2".into(), "p".into());
+        w.parent_overrides.insert("c2".into(), String::new()); // detached
+        w.bg_nonempty.insert("c3".into(), "bg1\trunning\tbuild".into());
+        w.asks.insert("a1".into(), Ask { thread: "c1".into(), kind: "input".into(), ..Default::default() });
+
+        let mut rows = vec![
+            mk_row("p", "proj1", "opus", "running", 0),
+            mk_row("c1", "proj1", "opus", "completed", 0),
+            mk_row("c2", "proj1", "haiku", "completed", 1),
+            mk_row("c3", "proj1", "opus", "completed", 0),
+        ];
+        let snap = threads_json_lock_snap(&w, &mut rows);
+        let out = finalize_threads_json(rows, snap);
+
+        assert_eq!(out[0]["phase"], "working");
+        assert_eq!(out[0]["parent"], "");
+        assert_eq!(out[1]["model"], "sonnet-override");
+        assert_eq!(out[1]["parent"], "p");
+        assert_eq!(out[1]["phase"], "input");
+        assert_eq!(out[2]["parent"], "");
+        assert_eq!(out[2]["phase"], "approval");
+        assert_eq!(out[3]["phase"], "monitoring");
+        assert_eq!(out[3]["waiting"], 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_threads_json_lock_hold_14k() {
+        let mut w = World::default();
+        let n = 13_962usize;
+        let mut base_rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = format!("t1700000000-{i}");
+            let proj = format!("p{}", i % 109);
+            w.threads.insert(id.clone(), T { project: proj.clone(), model: "claude-opus-4-6".into(), ..Default::default() });
+            if i % 10 == 0 && i >= 109 {
+                w.parents.insert(id.clone(), format!("t1700000000-{}", i - 109));
+            }
+            base_rows.push(mk_row(&id, &proj, "claude-opus-4-6", "completed", 0));
+        }
+        w.parent_overrides.insert("t1700000000-218".into(), "t1700000000-109".into());
+        for i in 0..8 {
+            w.bg_nonempty.insert(format!("t1700000000-{i}"), "bg1\trunning\tcmd".into());
+            w.watch_nonempty.insert(format!("t1700000000-{}", i + 100), "w1\trunning\twatch".into());
+        }
+        w.asks.insert("a1".into(), Ask { thread: "t1700000000-5".into(), kind: "approval".into(), ..Default::default() });
+
+        let iters = 30;
+        // Baseline: old lock-hold phase (measure lock-hold only, excluding setup clone)
+        let mut old_dur = std::time::Duration::ZERO;
+        let mut old_count = 0usize;
+        for _ in 0..iters {
+            let mut rows = base_rows.clone();
+            let t0 = std::time::Instant::now();
+            let mut snaps: Vec<(String, bool, bool, Option<String>, Option<String>)> = Vec::with_capacity(rows.len());
+            let mut asks_flags: std::collections::HashMap<&str, (bool, bool)> = std::collections::HashMap::new();
+            for a in w.asks.values() {
+                let e = asks_flags.entry(a.thread.as_str()).or_insert((false, false));
+                if a.kind == "approval" { e.0 = true; }
+                else if matches!(a.kind.as_str(), "input" | "plan" | "browser") { e.1 = true; }
+            }
+            let has_bg = !w.bg_nonempty.is_empty();
+            let has_watch = !w.watch_nonempty.is_empty();
+            let has_parent_ov = !w.parent_overrides.is_empty();
+            for r in &mut rows {
+                let wt = w.threads.get(&r.id);
+                if let Some(x) = wt { if x.model != r.model { r.model = x.model.clone(); } }
+                let self_live = wt.is_some_and(|x| !x.deleted);
+                let p_ref = if !has_parent_ov {
+                    w.parents.get(&r.id).map(String::as_str).unwrap_or("")
+                } else {
+                    w.parent_overrides.get(&r.id).or_else(|| w.parents.get(&r.id)).map(String::as_str).unwrap_or("")
+                };
+                let parent = if !p_ref.is_empty() && p_ref != r.id && self_live
+                    && w.threads.get(p_ref).is_some_and(|x| !x.deleted && x.project == r.project)
+                { p_ref.to_string() } else { String::new() };
+                let bg_raw = if has_bg { w.bg_nonempty.get(&r.id).cloned() } else { None };
+                let watch_raw = if has_watch { w.watch_nonempty.get(&r.id).cloned() } else { None };
+                let (has_approval, has_input) = if asks_flags.is_empty() { (false, false) } else { asks_flags.get(r.id.as_str()).copied().unwrap_or((false, false)) };
+                snaps.push((parent, has_approval, has_input, bg_raw, watch_raw));
+            }
+            old_dur += t0.elapsed();
+            old_count += snaps.len();
+        }
+        let old_ms = old_dur.as_secs_f64() * 1000.0 / iters as f64;
+
+        // New lock-hold phase
+        let mut new_dur = std::time::Duration::ZERO;
+        let mut new_count = 0usize;
+        for _ in 0..iters {
+            let mut rows = base_rows.clone();
+            let t1 = std::time::Instant::now();
+            let snap = threads_json_lock_snap(&w, &mut rows);
+            new_dur += t1.elapsed();
+            new_count += snap.parent_hits.len();
+        }
+        let new_ms = new_dur.as_secs_f64() * 1000.0 / iters as f64;
+        assert!(old_count > 0 && new_count > 0);
+        eprintln!(
+            "BENCH agents::threads_json lock-hold (13,962 threads): before={old_ms:.3} ms, after={new_ms:.3} ms ({:.2}x faster)",
+            old_ms / new_ms.max(0.0001)
+        );
+    }
+}
+

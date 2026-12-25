@@ -1,0 +1,176 @@
+//! The sender's tests: the wire against docs/telemetry.md and the receiver's schema (Backplane.Works telemetry.py), the planner, the outbox,
+//! and the consent paths end to end against a loopback receiver that checks the HMAC the way the real one does.
+use super::*;
+use crate::settings::{telemetry as tc, telemetry_usage as tu};
+use std::sync::Mutex as StdMutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+// ---- the wire ----
+
+// ---- the planner and the outbox ----
+
+// ---- end to end: a hub, a loopback receiver ----
+
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `ALLOWED`, `HUMAN` and the usage counters are process-wide, and a successful `thread.create` or `turn.start` on ANY hub in the binary (hub.rs) or a board counted anywhere feeds them while
+/// sending is allowed, which these tests switch on. `SERIAL` only keeps this module's tests from each other, so a test that claims exact events runs in a process of its own, with nothing else
+/// in it to touch them: the parent starts the binary again for that one test and judges its result.
+fn alone(name: &str) -> bool {
+    if std::env::var_os("BP_TELEMETRY_TEST_ALONE").is_some() { return false }
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--test-threads=1", "--nocapture"]).env("BP_TELEMETRY_TEST_ALONE", "1").output().unwrap();
+    assert!(out.status.success(), "{name} on its own:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    true
+}
+/// A receiver on 127.0.0.1 that checks the signature and answers `status`; keeps each accepted body.
+struct Recv { port: u16, bodies: Arc<StdMutex<Vec<Value>>>, status: Arc<AtomicU64> }
+async fn receiver() -> Recv {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let port = l.local_addr().unwrap().port();
+    let (bodies, status) = (Arc::new(StdMutex::new(vec![])), Arc::new(AtomicU64::new(202)));
+    let (b2, s2) = (bodies.clone(), status.clone());
+    tokio::spawn(async move { loop {
+        let Ok((mut sock, _)) = l.accept().await else { return };
+        let (b3, s3) = (b2.clone(), s2.clone());
+        tokio::spawn(async move {
+            let mut buf = vec![]; let mut chunk = [0u8; 4096];
+            let (head, body) = loop {
+                let n = sock.read(&mut chunk).await.unwrap_or(0); if n == 0 { return } buf.extend_from_slice(&chunk[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..i]).to_string();
+                    let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                    while buf.len() < i + 4 + len { let n = sock.read(&mut chunk).await.unwrap_or(0); if n == 0 { break } buf.extend_from_slice(&chunk[..n]); }
+                    break (head, String::from_utf8_lossy(&buf[i + 4..]).to_string());
+                }
+            };
+            let h = |k: &str| head.lines().find_map(|l| { let (a, b) = l.split_once(':')?; a.trim().eq_ignore_ascii_case(k).then(|| b.trim().to_string()) }).unwrap_or_default();
+            let ts: u64 = h("X-Backplane-Timestamp").parse().unwrap_or(0);
+            let genuine = h("X-Backplane-Key") == "dev-test" && crate::net::sign::check(KEY, now_ms() / 1000, ts, &body, &h("X-Backplane-Signature")) && h("Content-Type") == "application/json";
+            let code = if !genuine { 401 } else { s3.load(Relaxed) as u16 };
+            if genuine && code == 202 { b3.lock().unwrap().push(serde_json::from_str(&body).unwrap_or(Value::Null)); }
+            let _ = sock.write_all(format!("HTTP/1.1 {code} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes()).await;
+        });
+    } });
+    Recv { port, bodies, status }
+}
+fn tcfg(port: u16) -> Cfg { Cfg { url: format!("http://127.0.0.1:{port}/api/v1/events"), kid: "dev-test".into(), key: KEY.into(), channel: "dev".into() } }
+async fn hub(name: &str) -> crate::hub::TestHub {
+    let home = crate::plat::tmp::dir(&format!("tm-{name}"));
+    let h = Hub::start(crate::hub::Cfg { home: home.to_path_buf(), version: "0.15.3".into(), commit: "c".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() }, Arc::new(crate::presenter::Canned { reply: json!({}) })).await.unwrap();
+    h.register_rpc(Arc::new(tc::TelemetryRpc)); observe(&h); TEST_CAPABLE.store(true, Relaxed); tu::clear(); HUMAN.store(0, Relaxed);
+    crate::hub::TestHub::new(h, home)
+}
+async fn set(h: &Arc<Hub>, kv: &[(&str, &str)]) { let evs: Vec<Value> = kv.iter().map(|(k, v)| json!({"$":"SettingSet","key":k,"value":v,"at":1})).collect(); h.commit_many(&evs).await.unwrap(); }
+async fn call(h: &Arc<Hub>, m: &str, p: Value) -> Value { h.rpc_for(m).unwrap().call(h, &crate::api::Caller { gen: String::new(), client: 0 }, &json!(1), m, &p).await.remove(0) }
+async fn project(h: &Arc<Hub>) { h.commit(&json!({"$":"ProjectCreated","id":"p1","title":"Secret Board Co","root":"/home/someone/secret-path","at":1})).await.unwrap(); }
+fn sent_kinds(r: &Recv) -> Vec<String> { r.bodies.lock().unwrap().iter().flat_map(|b| b["events"].as_array().cloned().unwrap_or_default()).map(|e| e["e"].as_str().unwrap_or("").to_string()).collect() }
+
+#[tokio::test] async fn a_new_install_that_turns_it_off_in_setup_sends_nothing() {
+    let _g = SERIAL.lock().await; let r = receiver().await; let h = hub("new-off").await; let c = tcfg(r.port);
+    set(&h, &[("onboard.step", "welcome")]).await;
+    let st = crate::state::State::new();
+    let ob = crate::present::onboard::act(&st, "h", &json!({"rid":1}), &json!({}), &crate::present::onboard::Client { phone: false, os: "linux".into(), launcher: false }, "/h", "ob-usage", "off").unwrap();
+    for cmd in &ob.cmds { let t: Value = serde_json::from_str(cmd["text"].as_str().unwrap()).unwrap(); let (k, v) = (t["p"]["key"].as_str().unwrap(), t["p"]["value"].as_str().unwrap());
+        if tc::reserved(k) { tc::legacy(&h, &json!(1), k, v).await; } else { set(&h, &[(k, v)]).await; } }
+    call(&h, "telemetry.notice.act", json!({"action":"setup"})).await; set(&h, &[("onboard.done", "1")]).await;
+    for _ in 0..3 { job(&h, &c).await; }
+    assert!(r.bodies.lock().unwrap().is_empty()); assert!(!dir(&h.cfg.home).join("state.json").exists()); assert!(tc::offer(&h).await.is_null());
+    assert_eq!(h.setting("telemetry.share").await.as_deref(), Some("off"));
+}
+#[tokio::test] async fn an_existing_install_with_an_explicit_off_stays_off_and_sends_nothing() {
+    let _g = SERIAL.lock().await; let r = receiver().await; let h = hub("existing-off").await; let c = tcfg(r.port);
+    set(&h, &[("onboard.done", "1"), ("telemetry.share", "off"), ("telemetry.asked", "1"), ("telemetry.usage.asked", "0")]).await; project(&h).await;
+    assert!(tc::offer(&h).await.is_null(), "no notice: Off is the answer");
+    call(&h, "telemetry.notice.act", json!({"token": tc::NOTICE_TOKEN, "action": "shown"})).await; assert_eq!(h.setting(tc::NOTICE).await.unwrap_or_default(), "", "a notice that is not out records nothing");
+    call(&h, "telemetry.notice.act", json!({"action": "setup"})).await; // even a disclosure recorded later never flips an Off
+    for _ in 0..3 { job(&h, &c).await; }
+    assert!(r.bodies.lock().unwrap().is_empty()); assert!(!dir(&h.cfg.home).join("state.json").exists());
+    // an older decline in setup is the same
+    let h2 = hub("existing-declined").await; set(&h2, &[("onboard.done", "1"), ("onboard.usage", "off"), (tc::NOTICE, "shown")]).await;
+    job(&h2, &c).await; assert!(r.bodies.lock().unwrap().is_empty());
+}
+#[tokio::test] async fn the_outbox_survives_a_restart_and_is_replayed_once() {
+    if alone("settings::telemetry_send::tests::the_outbox_survives_a_restart_and_is_replayed_once") { return }
+    let _g = SERIAL.lock().await; let r = receiver().await; let h = hub("replay").await; let c = tcfg(r.port);
+    set(&h, &[("onboard.done", "1"), (tc::NOTICE, "chosen")]).await;
+    r.status.store(503, Relaxed); ALLOWED.store(true, Relaxed); human(); job(&h, &c).await;
+    let st = read_state(&h.cfg.home); assert_eq!(st.queue.iter().map(|e| e.e.as_str()).collect::<Vec<_>>(), ["install", "active"]); assert!(st.next > now_ms() / 1000);
+    // a receiver down: nothing sent again before the backoff
+    r.status.store(202, Relaxed); job(&h, &c).await; assert!(r.bodies.lock().unwrap().is_empty());
+    // "restart": the in-memory state goes; the file is all that is left (the backoff is let lapse)
+    let mut st = read_state(&h.cfg.home); st.next = 0; write_private(&h.cfg.home, "state.json", &serde_json::to_string(&st).unwrap()).unwrap(); HUMAN.store(0, Relaxed);
+    job(&h, &c).await; job(&h, &c).await;
+    assert_eq!(sent_kinds(&r), ["install", "active"], "each queued event once, the outbox's own"); assert!(read_state(&h.cfg.home).queue.is_empty());
+    let id = read_state(&h.cfg.home).id; assert!(r.bodies.lock().unwrap()[0]["events"].as_array().unwrap().iter().all(|e| e["id"] == id.as_str()));
+}
+#[tokio::test] async fn nothing_but_the_documented_fields_and_numbers_ever_leaves() {
+    if alone("settings::telemetry_send::tests::nothing_but_the_documented_fields_and_numbers_ever_leaves") { return }
+    let _g = SERIAL.lock().await; let r = receiver().await; let h = hub("content").await; let c = tcfg(r.port);
+    set(&h, &[("onboard.done", "1"), (tc::NOTICE, "shown")]).await;
+    job(&h, &c).await; // registered
+    project(&h).await;
+    h.commit_many(&[json!({"$":"ThreadCreated","id":"t-secret","project":"p1","title":"My Secret Thread Title","at":1}),
+        json!({"$":"MessagePosted","thread":"t-secret","msg":"m1","role":"user","text":"PROMPT-CONTENT-sk-ant-api03-SECRETKEY /home/someone/secret-path/board.kicad_pcb","at":1}),
+        json!({"$":"MessagePosted","thread":"t-secret","msg":"m2","role":"assistant","text":"ASSISTANT-CONTENT","at":1}),
+        json!({"$":"MessagePosted","thread":"L1~t9","msg":"m3","role":"user","text":"mirrored","at":1}),
+        json!({"$":"MailPosted","id":"mail-1","conv":"c","from":"bot:Secret Bot Name","to":"thread:t-secret","kind":"note","ref":"","want":"","head":"SECRET-HEAD","size":3,"at":1}),
+        json!({"$":"MailPosted","id":"mail-1","conv":"c","from":"bot:Secret Bot Name","to":"thread:t-secret","kind":"note","ref":"","want":"","head":"SECRET-HEAD","size":3,"at":1}),
+        json!({"$":"BotWoke","bot":"Secret Bot Name","hop":0,"at":1}),
+        json!({"$":"TurnUsage","thread":"t-secret","provider":"claude","model":"claude-secret-model","key":"k","input":10,"cread":20,"cwrite":30,"output":40,"reasoning":5,"cost":99,"known":"irwo","basis":"b","at":1})]).await.unwrap();
+    tu::bump(tu::BOARDS_CREATED, 1); tu::bump(tu::BOARDS_ORDERED, 1);
+    human(); job(&h, &c).await;
+    let all: String = r.bodies.lock().unwrap().iter().map(|b| b.to_string()).collect();
+    for bad in ["Secret", "SECRET", "CONTENT", "secret-path", "kicad_pcb", "sk-ant", "claude", "t-secret", "mail-1", "p1", "/home", KEY, "cost", "reasoning", "mirrored"] { assert!(!all.contains(bad), "{bad} leaked: {all}") }
+    let allowed_ev: std::collections::HashSet<&str> = ["e", "day", "id", "share", "ver", "prev", "ch", "os", "arch", "pow", "counts"].into();
+    for b in r.bodies.lock().unwrap().iter() {
+        assert_eq!(b.as_object().unwrap().keys().collect::<Vec<_>>(), ["v", "ts", "nonce", "events"]);
+        for e in b["events"].as_array().unwrap() { for k in e.as_object().unwrap().keys() { assert!(allowed_ev.contains(k.as_str()), "{k}") } }
+    }
+    let usage: Vec<Value> = r.bodies.lock().unwrap().iter().flat_map(|b| b["events"].as_array().cloned().unwrap_or_default()).filter(|e| e["e"] == "usage").collect();
+    assert_eq!(usage.len(), 1); let n = &usage[0]["counts"];
+    assert_eq!([&n["threads_created"], &n["user_messages"], &n["assistant_messages"], &n["bot_messages"], &n["bot_wakes"], &n["input_tokens"], &n["cache_read_tokens"], &n["cache_write_tokens"], &n["output_tokens"], &n["usage_turns"], &n["boards_created"], &n["boards_ordered"]].map(|v| v.as_u64().unwrap()),
+        [1, 1, 1, 1, 1, 10, 20, 30, 40, 1, 1, 1], "one mail id counts once; a mirrored thread counts nothing");
+    // an unchanged snapshot is not sent again
+    job(&h, &c).await; assert_eq!(r.bodies.lock().unwrap().iter().flat_map(|b| b["events"].as_array().cloned().unwrap_or_default()).filter(|e| e["e"] == "usage").count(), 1);
+}
+
+// ---- a 0.14 Off an import before 0.16.1 lost (import014/telemetry.rs) ----
+
+/// A 0.14 home whose log ends with these settings, in its own temp folder.
+fn old_014(name: &str, kv: &[(&str, &str)]) -> crate::plat::tmp::TempDir {
+    let d = crate::plat::tmp::dir(&format!("tm-old-{name}"));
+    let mut log = String::from("{\"$\":\"ProjectCreated\",\"id\":\"p1\",\"title\":\"Board\",\"root\":\"/x\",\"at\":1}\n");
+    for (k, v) in kv { log.push_str(&json!({"$":"SettingSet","key":k,"value":v,"at":2}).to_string()); log.push('\n'); }
+    std::fs::write(d.join("events.jsonl"), log).unwrap(); d
+}
+/// What Settings, Privacy shows as selected: On or Off.
+fn privacy_on(h: &Hub, st: &tc::State) -> bool {
+    let _ = h; let mut s = crate::state::State::new();
+    for (k, v) in [("telemetry.share", &st.share), ("telemetry.asked", &st.asked), ("telemetry.usage.asked", &st.usage_asked), ("onboard.usage", &st.onboard_usage), (tc::NOTICE, &st.notice)] { s.settings.insert(k.into(), v.clone()); }
+    let v = crate::present::settings::view(&s, &json!({"drafts": {"@settings.page": "privacy"}}), &json!({}));
+    let row = v["rows"].as_array().unwrap().iter().find(|r| r["buttons"].as_array().map_or(false, |b| b.iter().any(|x| x["action"] == "telemetry-on"))).cloned().unwrap();
+    assert_ne!(row["buttons"][0]["on"], row["buttons"][1]["on"]); row["buttons"][0]["on"] == true
+}
+/// A home 0.15.x or 0.16.0 imported from `old`: the result recorded, setup done, the project here, the 0.14 choice not.
+async fn imported_from(h: &Arc<Hub>, old: &std::path::Path) {
+    let done = json!({"state":"done","from":old.to_string_lossy(),"counts":{},"at":1}).to_string();
+    set(h, &[(crate::import014::DONE, &done), ("onboard.done", "1")]).await; project(h).await;
+}
+
+#[tokio::test] async fn an_imported_home_that_lost_its_0_14_off_gets_it_back_before_anything_is_sent() {
+    let _g = SERIAL.lock().await; let r = receiver().await; let c = tcfg(r.port);
+    let old = old_014("off", &[("telemetry.share", "off"), ("telemetry.asked", "1"), ("telemetry.usage.asked", "0"), ("telemetry.choice.revision", "1")]);
+    // the notice untouched, and the notice already drawn under 0.16.0 (it may send then): either way the first pass restores Off and sends nothing
+    for (n, notice) in [("lost-off", ""), ("lost-off-shown", "shown")] {
+        let h = hub(n).await; imported_from(&h, &old).await; if !notice.is_empty() { set(&h, &[(tc::NOTICE, notice)]).await; }
+        assert!(privacy_on(&h, &tc::state(&h).await), "the bug: the 0.14 Off is On here");
+        for _ in 0..3 { job(&h, &c).await; }
+        assert!(r.bodies.lock().unwrap().is_empty(), "{n}: nothing sent"); assert!(!dir(&h.cfg.home).join("state.json").exists(), "{n}: no id, no outbox");
+        let s = tc::state(&h).await; assert!(tc::off(&s.share, &s.usage_asked, &s.onboard_usage), "{n}: {s:?}");
+        assert_eq!((s.share.as_str(), s.asked.as_str(), s.usage_asked.as_str()), ("off", "1", "0"), "{n}: the same as Settings' Off");
+        assert!(!privacy_on(&h, &s), "{n}: Settings, Privacy shows Off"); assert!(tc::offer(&h).await.is_null(), "{n}: no notice");
+        assert_eq!(h.setting(crate::import014::telemetry::MENDED).await.as_deref(), Some("off"));
+        assert_eq!(crate::import014::telemetry::mend(&h).await, "", "{n}: once");
+    }
+}

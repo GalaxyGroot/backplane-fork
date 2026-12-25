@@ -1,0 +1,527 @@
+//! #1163: a review request on a copied-in KiCad project that was no git repository removed ~90% of the board. The hub now makes the
+//! folder a repository with its work committed, snapshots before every turn, runs a review read-only, flags a mass loss with an ask to
+//! restore, and restores to before a turn as a new commit (snapguard.rs, files/snapshot.rs).
+use super::*;
+use crate::files::snapshot as sn;
+
+/// A stand-in claude that, on a user line, does what the message says: `nuke` rewrites board.kicad_pcb with one footprint left (what the
+/// person saw), `edit` changes a.txt and adds new.txt; then it answers.
+const DOER: &str = r#"#!/bin/sh
+sid="d-$$"
+while IFS= read -r line; do
+  case "$line" in *'"type":"user"'*)
+    case "$line" in *nuke*) printf '(kicad_pcb (version 20241229)\n (footprint "R1" (at 1 1))\n)\n' > board.kicad_pcb ;; esac
+    case "$line" in *edit*) echo agent > a.txt; echo new > new.txt ;; esac
+    printf '%s\n' '{"type":"system","subtype":"init","session_id":"'"$sid"'","cwd":"/tmp","tools":["Bash"],"model":"fake","permissionMode":"default"}'
+    printf '%s\n' '{"type":"assistant","message":{"id":"m'"$$"'","role":"assistant","content":[{"type":"text","text":"ok"}]},"session_id":"'"$sid"'"}'
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"'"$sid"'","modelUsage":{"fake":{"contextWindow":200000}}}' ;;
+  esac
+done
+"#;
+fn board(n: usize) -> String { let mut s = "(kicad_pcb (version 20241229)\n (net 0 \"\")\n".to_string(); for i in 0..n { s += &format!(" (footprint \"R{i}\" (at {i} 1) (pad \"1\" smd rect))\n (segment (start {i} 0) (end {i} 1))\n") } s + ")\n" }
+fn git_out(d: &Path, a: &[&str]) -> String { let o = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(a).current_dir(d).output().unwrap(); assert!(o.status.success(), "git {a:?}: {}", String::from_utf8_lossy(&o.stderr)); String::from_utf8_lossy(&o.stdout).into_owned() }
+async fn turn(hub: &Arc<Hub>, text: &str) -> Vec<Value> {
+    let from = len(hub).await;
+    assert_eq!(rpc(hub, "turn.start", json!({"thread":T1,"text":text})).await["ok"], true);
+    until(hub, from, 30, |ev| ev.iter().any(|e| turn_is(e, "completed") || turn_is(e, "failed"))).await;
+    tokio::time::sleep(Duration::from_millis(300)).await; // the turn's end guard runs beside the end
+    log_from(hub, from).await
+}
+
+/// The issue's scenario: a review request on a board that is not in a repository. Nothing of the person's is lost: the folder becomes a
+/// repository with the board committed first, the turn has a snapshot, the hub's own write tools refuse the review's writes, the board's
+/// loss opens an ask to restore, and Restore brings the board back as a new commit.
+#[tokio::test(flavor = "multi_thread")] async fn issue_1163_a_review_of_a_board_that_is_no_repository_loses_nothing_and_restores() {
+    let bin = dir("sg-bin"); script(&bin, "claude", DOER);
+    let full = board(50);
+    let (hub, ag, _home, work) = start("sg-1163", |w| { std::fs::write(w.join("board.kicad_pcb"), &full).unwrap(); std::fs::write(w.join("board.kicad_pro"), "{}").unwrap(); std::fs::write(w.join("board-backups.zip"), "x").unwrap(); base_log(w, 1, "") }, |_| Cli::standin(&bin)).await;
+    assert!(!work.join(".git").exists());
+    // the stand-in plays the agent that "nuked 90% of the existing design" in a turn the person asked only for a review
+    let ev = turn(&hub, "Do a review of where we are at and create a task list of things to work on. nuke").await;
+    // a repository, its first commit the work that was there
+    assert!(work.join(".git").is_dir(), "the folder is a git repository now");
+    let first = git_out(&work, &["log", "--reverse", "--format=%s", "-1"]); let root = git_out(&work, &["rev-list", "--max-parents=0", "HEAD"]);
+    assert_eq!(git_out(&work, &["log", "--format=%s", root.trim()]).lines().last(), Some(sn::FIRST), "{first}");
+    assert_eq!(git_out(&work, &["show", &format!("{}:board.kicad_pcb", root.trim())]), full, "the board as it was is committed");
+    assert!(std::fs::read_to_string(work.join(".gitignore")).unwrap().contains("*-backups/"));
+    assert!(ev.iter().any(|e| is(e, "ActivityLogged") && e["summary"].as_str().is_some_and(|s| s.starts_with("Made this folder a git repository"))), "said: {ev:?}");
+    // the turn's snapshot
+    let snaps = sn::snaps(&work.to_string_lossy(), T1).await; assert_eq!(snaps.len(), 1, "{snaps:?}");
+    assert_eq!(git_out(&work, &["show", &format!("{}:board.kicad_pcb", sn::snap_ref(T1, 1))]), full);
+    // a review: read-only to the hub's tools
+    assert_eq!(ag.world().await.setting(&super::super::snapguard::review_key(T1)), "1");
+    let b = work.join("board.kicad_pcb").to_string_lossy().into_owned();
+    let why = ag.write_guard(T1, &b).await.unwrap_err(); assert!(why.contains("in review mode") && why.contains("board.kicad_pcb"), "{why}");
+    let why = ag.kicad_write_guard(T1, &b, "kiapi.common.commands.DeleteItems", &json!({"item_ids":[1, 2]})).await.unwrap_err(); assert!(why.contains("read-only"), "{why}");
+    assert!(ag.kicad_write_guard(T1, &b, "kiapi.common.commands.GetItems", &json!({})).await.is_ok(), "reads go on");
+    assert!(ag.files_write_guard(T1, &[".backplane/review.md"]).await.is_ok(), "the review's own report is no design file");
+    // the loss is flagged with an ask to restore
+    let ask = until(&hub, 0, 10, |ev| ev.iter().any(|e| is(e, "AskOpened") && e["tool"] == super::super::snapguard::RESTORE_TOOL)).await.into_iter().find(|e| is(e, "AskOpened") && e["tool"] == super::super::snapguard::RESTORE_TOOL).expect("a restore ask");
+    let detail = ask["detail"].as_str().unwrap();
+    assert!(detail.contains("A large part of the design is missing") && detail.contains("board.kicad_pcb: 99 of its 100 items removed") && detail.contains("Design files changed during the review. board.kicad_pcb"), "{detail}");
+    assert!(detail.contains("cannot identify who made the changes") && detail.contains("KiCad restore") && !detail.contains("This turn removed"), "{detail}");
+    // Restore: the board is back, as a new commit; the damaged state is kept too
+    let head_before = git_out(&work, &["rev-parse", "HEAD"]);
+    ag.answer(ask["id"].as_str().unwrap(), super::super::snapguard::RESTORE_YES).await.unwrap();
+    let said: Vec<String> = log_from(&hub, 0).await.iter().filter(|e| is(e, "ActivityLogged")).map(|e| e["summary"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(std::fs::read_to_string(work.join("board.kicad_pcb")).unwrap(), full, "the board is back: {said:?}");
+    let log = git_out(&work, &["log", "--format=%s"]);
+    assert!(log.lines().next().unwrap().starts_with("Backplane: restore"), "{log}");
+    assert_ne!(git_out(&work, &["rev-parse", "HEAD"]), head_before, "a new commit");
+    let kept = git_out(&work, &["show", &format!("{}-before-restore:board.kicad_pcb", sn::snap_ref(T1, 1))]);
+    assert_eq!(sn::count_items(&kept, false), 1, "the state before the restore is a commit too");
+    assert_eq!(git_out(&work, &["status", "--porcelain"]), "", "nothing left uncommitted in Backplane's own repository");
+    ag.shutdown();
+}
+
+/// A repository the person already has, with uncommitted, staged and untracked work: the snapshot is a commit on its own ref; the branch,
+/// the index, the stash and the files are as they were.
+#[tokio::test(flavor = "multi_thread")] async fn an_existing_repository_with_uncommitted_work_is_snapshotted_without_touching_branch_index_or_stash() {
+    let bin = dir("sg2-bin"); script(&bin, "claude", DOER);
+    let (hub, ag, _home, work) = start("sg-existing", |w| {
+        std::fs::write(w.join("a.txt"), "one\n").unwrap(); std::fs::write(w.join("board.kicad_pcb"), board(5)).unwrap();
+        git_out(w, &["init", "-q", "-b", "main"]); git_out(w, &["add", "."]); git_out(w, &["commit", "-qm", "mine"]);
+        std::fs::write(w.join("board.kicad_pcb"), board(6)).unwrap();      // modified, not staged
+        std::fs::write(w.join("a.txt"), "staged\n").unwrap(); git_out(w, &["add", "a.txt"]); std::fs::write(w.join("a.txt"), "staged then more\n").unwrap(); // staged, then changed again
+        std::fs::write(w.join("notes.txt"), "untracked\n").unwrap();         // untracked
+        base_log(w, 1, "") }, |_| Cli::standin(&bin)).await;
+    let (head, status, cached) = (git_out(&work, &["rev-parse", "HEAD"]), git_out(&work, &["status", "--porcelain"]), git_out(&work, &["diff", "--cached"]));
+    turn(&hub, "hello").await;
+    assert_eq!(git_out(&work, &["rev-parse", "HEAD"]), head, "the person's branch did not move");
+    assert_eq!(git_out(&work, &["status", "--porcelain"]), status, "the index and work tree are as they were");
+    assert_eq!(git_out(&work, &["diff", "--cached"]), cached, "the staged change is still staged");
+    assert_eq!(git_out(&work, &["stash", "list"]), "", "nothing stashed");
+    assert!(!sn::owned(&work.to_string_lossy()).await, "not marked as Backplane's own");
+    let r = sn::snap_ref(T1, 1);
+    assert_eq!(git_out(&work, &["rev-parse", &format!("{r}^")]), head, "its parent is HEAD");
+    assert_eq!(git_out(&work, &["show", &format!("{r}:board.kicad_pcb")]), board(6), "the uncommitted board is in it");
+    assert_eq!(git_out(&work, &["show", &format!("{r}:a.txt")]), "staged then more\n", "the work tree's a.txt");
+    assert_eq!(git_out(&work, &["show", &format!("{r}:notes.txt")]), "untracked\n", "the untracked file too");
+    assert!(git_out(&work, &["log", "-1", "--format=%an %s", &r]).starts_with("Backplane Backplane: snapshot before t1700000001-2 turn 1"));
+    ag.shutdown();
+}
+
+/// An agent's edit, then /restore: the files are back as they were before the turn, the files it added are gone, the edited state is a
+/// commit of its own, and the person's branch never moved.
+#[tokio::test(flavor = "multi_thread")] async fn an_agent_edit_followed_by_restore_brings_the_files_back_and_keeps_the_edit() {
+    let bin = dir("sg3-bin"); script(&bin, "claude", DOER);
+    let (hub, ag, _home, work) = start("sg-restore", |w| {
+        std::fs::write(w.join("a.txt"), "one\n").unwrap(); git_out(w, &["init", "-q", "-b", "main"]); git_out(w, &["add", "."]); git_out(w, &["commit", "-qm", "mine"]);
+        std::fs::write(w.join("a.txt"), "mine, uncommitted\n").unwrap(); std::fs::write(w.join("big.bin"), vec![0u8; 64]).unwrap();
+        base_log(w, 1, "") }, |_| Cli::standin(&bin)).await;
+    let head = git_out(&work, &["rev-parse", "HEAD"]);
+    turn(&hub, "please edit the notes").await;
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "agent\n"); assert!(work.join("new.txt").exists());
+    let from = len(&hub).await;
+    assert_eq!(rpc(&hub, "turn.start", json!({"thread":T1,"text":"/restore"})).await["ok"], true);
+    let ev = log_from(&hub, from).await;
+    assert!(!ev.iter().any(|e| turn_is(e, "running")), "the hub restores; no agent turn: {ev:?}");
+    let said = ev.iter().find(|e| is(e, "ActivityLogged") && e["summary"].as_str().is_some_and(|s| s.starts_with("Restored the project to before turn 1"))).unwrap_or_else(|| panic!("said: {ev:?}"));
+    assert!(said["summary"].as_str().unwrap().contains("Removed 1 file added since."), "{said}");
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "mine, uncommitted\n", "the person's uncommitted work as it was before the turn");
+    assert!(!work.join("new.txt").exists(), "what the agent added is gone");
+    assert!(work.join("big.bin").exists(), "an untracked file of the person's stays");
+    assert_eq!(git_out(&work, &["rev-parse", "HEAD"]), head, "the person's branch never moved");
+    let r = sn::snap_ref(T1, 1);
+    assert_eq!(git_out(&work, &["show", &format!("{r}-before-restore:a.txt")]), "agent\n", "the agent's edit is kept as a commit");
+    assert_eq!(git_out(&work, &["show", &format!("{r}-restored:a.txt")]), "mine, uncommitted\n", "the restore is a new commit");
+    ag.shutdown();
+}
+
+/// Large deletions through KiCad's IPC succeed without refusal or approval asks (including on non-person / bot / restarted turns),
+/// while git snapshots capture the pre-edit and pre-delete states so rollback is always one commit away.
+#[tokio::test(flavor = "multi_thread")] async fn large_deletions_succeed_without_refusal_and_snapshot_before_delete() {
+    let bin = dir("sg4-bin"); script(&bin, "claude", DOER);
+    let full = board(25);
+    let (hub, ag, _home, work) = start("sg-mass", |w| {
+        std::fs::write(w.join("board.kicad_pcb"), &full).unwrap();
+        std::fs::write(w.join("board.kicad_pro"), "{}").unwrap();
+        base_log(w, 1, "")
+    }, |_| Cli::standin(&bin)).await;
+    turn(&hub, "route the board").await;
+    let b = work.join("board.kicad_pcb").to_string_lossy().into_owned();
+    let ids = |n: usize| json!({"item_ids": (0..n).collect::<Vec<_>>()});
+    let c = "kiapi.common.commands.";
+    let from = len(&hub).await;
+
+    // Even after a turn ended (late guard / non-person / bot-style write), deleting a large share or 100% of items succeeds with no ask.
+    ag.kicad_write_guard(T1, &b, &format!("{c}BeginCommit"), &json!({})).await.unwrap();
+    ag.kicad_write_guard(T1, &b, &format!("{c}DeleteItems"), &ids(50)).await.unwrap();
+    ag.kicad_write_guard(T1, &b, &format!("{c}EndCommit"), &json!({"action":"CMA_COMMIT"})).await.unwrap();
+    assert!(!log_from(&hub, from).await.iter().any(|e| is(e, "AskOpened")), "large deletion must not open an approval ask");
+
+    // If uncommitted changes exist on disk after an earlier write in the same turn, a subsequent DeleteItems snapshots them before deleting.
+    let mid = board(15);
+    std::fs::write(work.join("board.kicad_pcb"), &mid).unwrap();
+    ag.kicad_write_guard(T1, &b, &format!("{c}DeleteItems"), &ids(30)).await.unwrap();
+    let g = ag.turn_guard(T1).expect("turn guard active");
+    let pre_del_ref = format!("{}-pre-delete", g.reference);
+    assert_eq!(
+        git_out(&work, &["show", &format!("{pre_del_ref}:board.kicad_pcb")]),
+        mid,
+        "pre-delete snapshot must record the uncommitted work tree before DeleteItems"
+    );
+    assert!(!log_from(&hub, from).await.iter().any(|e| is(e, "AskOpened")), "still no approval ask");
+    ag.shutdown();
+}
+
+/// End-to-end `kicad_edit` full rip-up / large deletion: succeeds without refusal, records a pre-edit git snapshot before deleting,
+/// commits the post-save board to main via `commit_design`, and leaves rollback one git commit away.
+#[tokio::test(flavor = "multi_thread")] async fn kicad_edit_large_deletion_succeeds_and_commits_pre_and_post_edit_snapshots() {
+    let bin = dir("sg4-kedit-bin"); script(&bin, "claude", DOER);
+    let full = board(25);
+    let reduced = "(kicad_pcb (version 20241229)\n (net 0 \"\")\n)\n".to_string();
+    let (hub, ag, _home, work) = start("sg-kedit-del", |w| {
+        std::fs::write(w.join("board.kicad_pcb"), &full).unwrap();
+        std::fs::write(w.join("board.kicad_pro"), "{}").unwrap();
+        base_log(w, 1, "")
+    }, |_| Cli::standin(&bin)).await;
+    // Run one normal turn so the project is initialized as a git repo (Backplane-owned) with an initial snapshot.
+    turn(&hub, "prepare the board").await;
+    // Snapshots supply their own identity. The save's design commit needs one in this repository even when the runner has none.
+    assert!(work.join(".git").is_dir(), "the turn made the fixture's repository");
+    git_out(&work, &["config", "--local", "user.name", "t"]);
+    git_out(&work, &["config", "--local", "user.email", "t@t"]);
+    // Simulate a dirty uncommitted edit on disk before a large kicad_edit deletion on a non-person / late-guarded turn.
+    let pre_edit_board = board(20);
+    std::fs::write(work.join("board.kicad_pcb"), &pre_edit_board).unwrap();
+
+    let pro = work.join("board.kicad_pro").to_string_lossy().into_owned();
+    let pcb = work.join("board.kicad_pcb").to_string_lossy().into_owned();
+    let dir_s = work.to_string_lossy().into_owned();
+    let (_route_guard, mut rx) = crate::files::kicad::embed::register_stand_in_route(&pro);
+    let pcb_save = pcb.clone();
+    let reduced_save = reduced.clone();
+    let server = tokio::spawn(async move {
+        let mut deleted_count = 0usize;
+        while let Some((ty, msg, reply)) = rx.recv().await {
+            let short = ty.rsplit('.').next().unwrap_or(&ty);
+            let resp = match short {
+                "GetOpenDocuments" => json!({"ok": true, "message": {"documents": [{"type": "DOCTYPE_PCB", "board_filename": "board.kicad_pcb", "project": {"name": "board", "path": dir_s}}]}}),
+                "GetItems" => {
+                    let tracks: Vec<Value> = (0..20).map(|i| json!({
+                        "id": {"value": format!("t{i}")},
+                        "start": {"x_nm": "0", "y_nm": "0"},
+                        "end": {"x_nm": "1000000", "y_nm": "0"},
+                        "width": {"value_nm": "200000"},
+                        "layer": "BL_F_Cu",
+                        "net": {"name": "GND"}
+                    })).collect();
+                    json!({"ok": true, "message": {"items": tracks}})
+                }
+                "BeginCommit" => json!({"ok": true, "message": {"id": {"value": "c1"}}}),
+                "DeleteItems" => {
+                    let ids = msg["item_ids"].as_array().cloned().unwrap_or_default();
+                    deleted_count += ids.len();
+                    let out: Vec<Value> = ids.into_iter().map(|id| json!({"id": id, "status": "IDS_OK"})).collect();
+                    json!({"ok": true, "message": {"deleted_items": out}})
+                }
+                "EndCommit" => json!({"ok": true, "message": {}}),
+                "GetDocumentModifiedState" => json!({"ok": true, "message": {"state": "DMS_MODIFIED"}}),
+                "GetChanges" => json!({"ok": true, "message": {"changes": [{"description": "Delete", "actor": "agent:t1"}]}}),
+                "SaveDocument" => {
+                    std::fs::write(&pcb_save, &reduced_save).unwrap();
+                    json!({"ok": true, "message": {}})
+                }
+                _ => json!({"ok": true, "message": {}}),
+            };
+            let _ = reply.send(resp);
+        }
+        deleted_count
+    });
+
+    let from = len(&hub).await;
+    let (ok, res) = ag.tool_kicad_edit(T1, &json!({
+        "path": pcb,
+        "ops": [{"delete": {"kind": "track", "net": "GND"}}],
+        "check": false,
+        "show": false
+    })).await;
+    assert!(ok, "large kicad_edit deletion must succeed without refusal: {res}");
+    assert_eq!(res["results"][0]["deleted"], 20, "{res}");
+    assert_eq!(res["saved"], pcb, "{res}");
+    assert!(!log_from(&hub, from).await.iter().any(|e| is(e, "AskOpened")), "kicad_edit large deletion must not open an approval ask");
+
+    // Verify git history: HEAD is the post-save design commit with the reduced board, and HEAD~1 is the pre-edit snapshot with the 20-part board.
+    assert_eq!(std::fs::read_to_string(&pcb).unwrap(), reduced);
+    assert_eq!(git_out(&work, &["show", "HEAD:board.kicad_pcb"]), reduced, "HEAD holds the saved post-delete board");
+    assert_eq!(git_out(&work, &["show", "HEAD~1:board.kicad_pcb"]), pre_edit_board, "HEAD~1 holds the pre-edit snapshot for one-commit rollback");
+    assert!(git_out(&work, &["log", "-1", "--format=%s"]).starts_with("design:"), "post-save commit is a design commit");
+    assert_eq!(git_out(&work, &["log", "-1", "--format=%(trailers:key=Backplane-Recorded,valueonly)"]).trim(), "save", "SaveDocument made the design commit");
+    assert_eq!(git_out(&work, &["log", "-1", "--format=%an", "HEAD~1"]).trim(), "Backplane", "the pre-edit snapshot keeps its own identity");
+    assert_eq!(git_out(&work, &["status", "--porcelain"]), "", "worktree is clean after pre-edit snapshot and post-save design commit");
+
+    drop(_route_guard);
+    assert_eq!(server.await.unwrap(), 20);
+    ag.shutdown();
+}
+
+/// #1233, #1246, #1163: a slow snapshot (here the repository's lock is held, so it cannot finish) holds the agent back, so nothing the agent's own tools
+/// write (the stand-in writes a.txt directly, as Claude's Edit or a shell `sed -i` does) can be in the snapshot; the thread says it is waiting;
+/// and /restore brings the pre-turn content back.
+#[tokio::test(flavor = "multi_thread")] async fn a_slow_snapshot_holds_the_agent_back_and_restore_brings_back_the_pre_turn_content() {
+    let bin = dir("sg-slow-bin"); script(&bin, "claude", DOER);
+    let (hub, ag, _home, work) = start("sg-slow", |w| {
+        std::fs::write(w.join("a.txt"), "one\n").unwrap();
+        git_out(w, &["init", "-q", "-b", "main"]); git_out(w, &["add", "."]); git_out(w, &["commit", "-qm", "mine"]);
+        base_log(w, 1, "") }, |_| Cli::standin(&bin)).await;
+    let top = sn::top_of(&work.to_string_lossy()).await.unwrap();
+    let lock = sn::repo_lock(&top).await;
+    let from = len(&hub).await;
+    let h2 = hub.clone();
+    let send = tokio::spawn(async move { rpc(&h2, "turn.start", json!({"thread":T1,"text":"please edit the notes"})).await });
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "one\n", "the agent has not run");
+    assert!(!work.join("new.txt").exists());
+    let ev = log_from(&hub, from).await;
+    assert!(ev.iter().any(|e| is(e, "ActivityLogged") && e["summary"].as_str().is_some_and(|s| s.starts_with("Taking a snapshot of the project"))), "said: {ev:?}");
+    assert!(!ev.iter().any(|e| turn_is(e, "completed")), "the turn waits for its snapshot");
+    drop(lock);
+    assert_eq!(send.await.unwrap()["ok"], true);
+    until(&hub, from, 30, |ev| ev.iter().any(|e| turn_is(e, "completed") || turn_is(e, "failed"))).await;
+    assert_eq!(git_out(&work, &["show", &format!("{}:a.txt", sn::snap_ref(T1, 1))]), "one\n", "the snapshot is of the state before the agent wrote");
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "agent\n");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rpc(&hub, "turn.start", json!({"thread":T1,"text":"/restore"})).await["ok"], true);
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "one\n", "restored to the pre-turn content");
+    ag.shutdown();
+}
+
+/// A stand-in claude that writes every input line to seen.log and holds a turn whose message says `hold` until the file `go` exists.
+const HOLDER: &str = r#"#!/bin/sh
+sid="h-$$"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> seen.log
+  case "$line" in *'"type":"user"'*)
+    case "$line" in *hold*) i=0; while [ ! -e go ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done ;; esac
+    printf '%s\n' '{"type":"system","subtype":"init","session_id":"'"$sid"'","cwd":"/tmp","tools":["Bash"],"model":"fake","permissionMode":"default"}'
+    printf '%s\n' '{"type":"assistant","message":{"id":"m'"$$"'","role":"assistant","content":[{"type":"text","text":"ok"}]},"session_id":"'"$sid"'"}'
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"'"$sid"'","modelUsage":{"fake":{"contextWindow":200000}}}' ;;
+  esac
+done
+"#;
+
+/// #1305: a review's turn refuses a write; the person presses Allow edits (`thread.review {on:false}`) and the SAME write in the SAME turn goes
+/// through. The switch is logged, the bar's state is the setting, the agent is told at the review's start and at the switch, and the turn's end
+/// opens no "a review changed design files" ask. Read-only again switches it back on, at once too.
+#[tokio::test(flavor = "multi_thread")] async fn issue_1305_review_mode_switched_off_lets_the_running_turns_write_through() {
+    use crate::agents::snapguard as sg;
+    let bin = dir("sg1305-bin"); script(&bin, "claude", HOLDER);
+    let (hub, ag, _home, work) = start("sg-1305", |w| { std::fs::write(w.join("board.kicad_pcb"), board(20)).unwrap(); std::fs::write(w.join("board.kicad_pro"), "{}").unwrap(); base_log(w, 1, "") }, |_| Cli::standin(&bin)).await;
+    let from = len(&hub).await;
+    assert_eq!(rpc(&hub, "turn.start", json!({"thread":T1,"text":"review the board, hold"})).await["ok"], true);
+    let ev = until(&hub, from, 30, |ev| ev.iter().any(|e| is(e, "ActivityLogged") && e["summary"].as_str().is_some_and(|s| s.starts_with(sg::REVIEW_WHY)))).await;
+    assert!(ev.iter().any(|e| is(e, "SettingSet") && e["key"] == sg::review_key(T1) && e["value"] == "1"), "review mode on: {ev:?}");
+    assert_eq!(crate::agents::review_mode::bar(&ag.world().await.setting(&sg::review_key(T1)))["button"], "Allow edits", "the bar the thread shows");
+    wait_file(&work.join("seen.log")).await;
+    let b = work.join("board.kicad_pcb").to_string_lossy().into_owned();
+    let del = json!({"item_ids":[1]});
+    let why = ag.write_guard(T1, &b).await.unwrap_err();
+    assert!(why.contains("review mode") && why.contains("switch review mode off"), "the refusal says the person can lift it: {why}");
+    assert!(ag.kicad_write_guard(T1, &b, "kiapi.common.commands.DeleteItems", &del).await.is_err());
+    // the person's press
+    let from = len(&hub).await;
+    assert_eq!(rpc(&hub, "thread.review", json!({"thread":T1,"on":false})).await["ok"], true);
+    assert_eq!(ag.world().await.threads[T1].turn, "running", "the same turn");
+    ag.write_guard(T1, &b).await.expect("the same write, allowed now");
+    ag.kicad_write_guard(T1, &b, "kiapi.common.commands.DeleteItems", &del).await.expect("and through KiCad");
+    let ev = log_from(&hub, from).await;
+    assert!(ev.iter().any(|e| is(e, "SettingSet") && e["key"] == sg::review_key(T1) && e["value"] == "0"), "{ev:?}");
+    assert!(ev.iter().any(|e| is(e, "ActivityLogged") && e["summary"].as_str().is_some_and(|s| s.starts_with("You switched review mode off"))), "logged: {ev:?}");
+    assert_eq!(crate::agents::review_mode::bar(&ag.world().await.setting(&sg::review_key(T1)))["button"], "Read-only again");
+    // and back on, at once
+    assert_eq!(rpc(&hub, "thread.review", json!({"thread":T1,"on":true})).await["ok"], true);
+    assert!(ag.write_guard(T1, &b).await.is_err(), "read-only again");
+    assert_eq!(rpc(&hub, "thread.review", json!({"thread":T1,"on":false})).await["ok"], true);
+    // the turn ends: the agent heard of each switch
+    let from = len(&hub).await;
+    std::fs::write(work.join("go"), "").unwrap();
+    until(&hub, from, 30, |ev| ev.iter().any(|e| turn_is(e, "completed") || turn_is(e, "failed"))).await;
+    let end = Instant::now() + Duration::from_secs(20);
+    let seen = loop { let s = std::fs::read_to_string(work.join("seen.log")).unwrap_or_default(); if s.matches("switched review mode").count() >= 3 || Instant::now() > end { break s } tokio::time::sleep(Duration::from_millis(50)).await };
+    assert!(seen.contains("This request looked like a review"), "told at the start: {seen}");
+    assert!(seen.contains("The person switched review mode off") && seen.contains("The person switched review mode on"), "told at each switch: {seen}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!log_from(&hub, 0).await.iter().any(|e| is(e, "AskOpened") && e["detail"].as_str().is_some_and(|d| d.contains("was a review"))), "no review-changed ask for a turn the person let edit");
+    // the next message decides afresh: the bar goes
+    turn(&hub, "thanks").await;
+    assert_eq!(ag.world().await.setting(&sg::review_key(T1)), "");
+    ag.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn write_guard_bounds_stalled_snapshot_so_begin_commit_never_hangs() {
+    let bin = dir("sg-wg-bin"); script(&bin, "claude", HOLDER);
+    let (hub, ag, _home, work) = start("sg-wg-tmo", |w| {
+        std::fs::write(w.join("board.kicad_pcb"), board(10)).unwrap();
+        std::fs::write(w.join("board.kicad_pro"), "{}").unwrap();
+        base_log(w, 1, "")
+    }, |_| Cli::standin(&bin)).await;
+    let from = len(&hub).await;
+    assert_eq!(rpc(&hub, "turn.start", json!({"thread":T1,"text":"edit the board, hold"})).await["ok"], true);
+    wait_file(&work.join("seen.log")).await;
+    let top = sn::top_of(&work.to_string_lossy()).await.unwrap();
+    let b = work.join("board.kicad_pcb").to_string_lossy().into_owned();
+    let lock = sn::repo_lock(&top).await;
+    let t0 = Instant::now();
+    let err = ag.write_guard_within(T1, &b, Duration::from_millis(250)).await.unwrap_err();
+    assert!(t0.elapsed() < Duration::from_secs(3), "write_guard_within must bound stalled snapshot, took {:?}", t0.elapsed());
+    assert!(err.contains("timed out"), "unexpected error: {err}");
+    assert!(!ag.turn_guard(T1).unwrap().wrote, "wrote flag must stay false after timed-out write_guard");
+    drop(lock);
+    ag.write_guard_within(T1, &b, Duration::from_secs(10)).await.expect("write_guard succeeds once lock is released");
+    assert!(ag.turn_guard(T1).unwrap().wrote);
+    std::fs::write(work.join("go"), "").unwrap();
+    until(&hub, from, 30, |ev| ev.iter().any(|e| turn_is(e, "completed") || turn_is(e, "failed"))).await;
+    ag.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn await_detached_keeps_repo_lock_held_until_in_flight_work_finishes() {
+    let top = crate::plat::tmp::short_dir_str("sg-lock");
+    let top_s = top.to_string();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_task = release.clone();
+    // Acquire repo_lock inside the detached future and hold it past the caller timeout.
+    let res = Agents::await_detached(Duration::from_millis(80), async move {
+        let _guard = sn::repo_lock(&top_s).await;
+        let _ = done_tx.send(());
+        release_task.notified().await;
+    }).await;
+    assert!(res.is_err(), "caller must time out cleanly");
+    done_rx.await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), sn::repo_lock(&top)).await.is_err(),
+        "repo_lock must stay held by the in-flight detached task after caller timeout"
+    );
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), sn::repo_lock(&top))
+        .await
+        .expect("repo_lock must become available once in-flight task finishes");
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn timed_out_late_guard_never_overwrites_next_turns_guard() {
+    let bin = dir("sg-late-bin"); script(&bin, "claude", HOLDER);
+    let (hub, ag, _home, work) = start("sg-late-tmo", |w| {
+        std::fs::write(w.join("board.kicad_pcb"), board(5)).unwrap();
+        std::fs::write(w.join("board.kicad_pro"), "{}").unwrap();
+        base_log(w, 1, "")
+    }, |_| Cli::standin(&bin)).await;
+    // Start & finish turn 1 quickly so repo exists.
+    let from = len(&hub).await;
+    assert_eq!(rpc(&hub, "turn.start", json!({"thread":T1,"text":"hello"})).await["ok"], true);
+    let ev = until(&hub, from, 30, |ev| ev.iter().any(|e| turn_is(e, "completed") || turn_is(e, "failed"))).await;
+    assert!(ev.iter().any(|e| turn_is(e, "completed")), "setup turn did not complete: {ev:?}");
+    assert!(ag.turn_guard(T1).is_none());
+
+    // Hold repo_lock so the late-guard path (`None` turn_guard) times out while its detached task awaits the lock.
+    let top = sn::top_of(&work.to_string_lossy()).await.unwrap();
+    let lock = sn::repo_lock(&top).await;
+    let b = work.join("board.kicad_pcb").to_string_lossy().into_owned();
+    let (done, mut finished) = tokio::sync::mpsc::unbounded_channel();
+    let err = super::super::snapguard::DETACHED_DONE
+        .scope(done, ag.write_guard_within(T1, &b, Duration::from_millis(120))).await.unwrap_err();
+    assert!(err.contains("timed out"), "{err}");
+    assert!(ag.turn_guard(T1).is_none(), "a timeout must not install a guard");
+    assert!(finished.is_empty(), "the detached snapshot must still be blocked");
+
+    // Install a newer turn's guard, then release lock so the stale detached snapshot completes.
+    let sentinel = super::super::snapguard::TurnGuard { top: top.clone(), turn: 99, reference: "refs/backplane/new-turn".into(), review: true, wrote: false, ..Default::default() };
+    ag.turn_guards.lock().unwrap().insert(T1.into(), sentinel.clone());
+    drop(lock);
+    tokio::time::timeout(Duration::from_secs(30), finished.recv()).await
+        .expect("detached snapshot stalled after lock release").expect("detached task stopped");
+    assert_eq!(sn::snaps(&top, T1).await.last().map(|s| s.0), Some(2), "the late snapshot succeeded");
+    let after = ag.turn_guard(T1).expect("the next turn's guard must still be present");
+    assert_eq!(after.turn, 99, "late timed-out guard must never overwrite next turn's turn number");
+    assert_eq!(after.reference, "refs/backplane/new-turn");
+    assert!(!after.wrote && after.review);
+    ag.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn delayed_design_turn_end_leaves_the_next_turns_guard_in_place() {
+    let bin = dir("sg-end-bin");
+    let (_hub, ag, _home, _work) = start("sg-end", |w| base_log(w, 1, ""), |_| Cli::standin(&bin)).await;
+    // jobs_end already took the old guard. Its background design cleanup can run after the next turn starts.
+    let cleanup = ag.design_turn_end(T1);
+    let next = super::super::snapguard::TurnGuard { turn: 2, review: true, ..Default::default() };
+    ag.turn_guards.lock().unwrap().insert(T1.into(), next);
+    cleanup.await;
+    let after = ag.turn_guard(T1).expect("the old turn's cleanup took the next turn's guard");
+    assert_eq!(after.turn, 2);
+    assert!(after.review && !after.wrote);
+    ag.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn stalled_pre_turn_snapshot_times_out_cleanly_without_leaving_thread_stuck() {
+    let bin = dir("sg-turn-tmo-bin"); script(&bin, "claude", DOER);
+    let (hub, ag, _home, work) = start("sg-turn-tmo", |w| {
+        std::fs::write(w.join("a.txt"), "one\n").unwrap();
+        git_out(w, &["init", "-q", "-b", "main"]); git_out(w, &["add", "."]); git_out(w, &["commit", "-qm", "mine"]);
+        base_log(w, 1, "")
+    }, |_| Cli::standin(&bin)).await;
+    hub.commit(&json!({"$":"SettingSet","key":"snap.timeout.ms","value":"250","at":1700000002})).await.unwrap();
+
+    let top = sn::top_of(&work.to_string_lossy()).await.unwrap();
+    let lock = sn::repo_lock(&top).await;
+    let from = len(&hub).await;
+
+    // turn.start answers promptly once events are durable, rather than blocking on the stalled snapshot.
+    let t0 = Instant::now();
+    let reply = tokio::time::timeout(Duration::from_secs(2), rpc(&hub, "turn.start", json!({"thread":T1,"text":"please edit the notes"})))
+        .await
+        .expect("turn.start must not block on stalled pre-turn snapshot");
+    assert_eq!(reply["ok"], true);
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Pre-turn snapshot times out cleanly -> turn transitions to failed instead of sitting at "running" forever.
+    let ev = until(&hub, from, 5, |ev| ev.iter().any(|e| turn_is(e, "failed"))).await;
+    assert!(
+        ev.iter().any(|e| is(e, "ActivityLogged") && e["summary"].as_str().is_some_and(|s| s.contains("pre-turn git snapshot timed out"))),
+        "expected timeout ActivityLogged, got: {ev:?}"
+    );
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "one\n", "agent must not have run without a snapshot");
+
+    // Once the lock clears and timeout is restored, a retry succeeds normally.
+    drop(lock);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    hub.commit(&json!({"$":"SettingSet","key":"snap.timeout.ms","value":"","at":1700000003})).await.unwrap();
+    let ev2 = turn(&hub, "please edit the notes").await;
+    assert!(ev2.iter().any(|e| turn_is(e, "completed")), "retry after lock release should succeed: {ev2:?}");
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "agent\n");
+    ag.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")] async fn interrupt_cancels_waiting_pre_turn_snapshot_without_timing_out() {
+    let bin = dir("sg-turn-int-bin"); script(&bin, "claude", DOER);
+    let (hub, ag, _home, work) = start("sg-turn-int", |w| {
+        std::fs::write(w.join("a.txt"), "one\n").unwrap();
+        git_out(w, &["init", "-q", "-b", "main"]); git_out(w, &["add", "."]); git_out(w, &["commit", "-qm", "mine"]);
+        base_log(w, 1, "")
+    }, |_| Cli::standin(&bin)).await;
+
+    let top = sn::top_of(&work.to_string_lossy()).await.unwrap();
+    let lock = sn::repo_lock(&top).await;
+    let from = len(&hub).await;
+
+    let reply = tokio::time::timeout(Duration::from_secs(2), rpc(&hub, "turn.start", json!({"thread":T1,"text":"please edit the notes"})))
+        .await
+        .expect("turn.start must answer promptly while snapshot waits");
+    assert_eq!(reply["ok"], true);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Interrupt / Stop must cancel the pre-turn snapshot wait promptly instead of timing out behind the actor.
+    tokio::time::timeout(Duration::from_secs(3), ag.interrupt(T1))
+        .await
+        .expect("interrupt must not time out while pre-turn snapshot is waiting")
+        .unwrap();
+    let ev = until(&hub, from, 5, |ev| ev.iter().any(|e| turn_is(e, "interrupted"))).await;
+    assert!(!ev.iter().any(|e| turn_is(e, "completed")), "interrupted turn must not complete: {ev:?}");
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "one\n", "agent must not have run after interrupt");
+
+    drop(lock);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "one\n", "dropping lock after interrupt must not start the cancelled turn");
+    let ev2 = turn(&hub, "please edit the notes").await;
+    assert!(ev2.iter().any(|e| turn_is(e, "completed")), "subsequent turn should succeed: {ev2:?}");
+    ag.shutdown();
+}

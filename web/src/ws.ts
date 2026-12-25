@@ -1,0 +1,355 @@
+// data/1 JSON + binary CBOR WebSocket client for Backplane web UI.
+// Authenticates strictly via the HttpOnly __Host-bp_web cookie (never ?token=).
+import { JsonPatch } from "./jsonPatch";
+import { RawInflater } from "./inflate";
+import { DEV_PROFILE, devRecord } from "./dev-profile";
+import type { NoProviderNotice } from "./provider-notice";
+
+export interface HomeMoving {
+  to: string;
+  state: "moving" | "failed";
+  step?: string;
+  note?: string;
+  done?: number;
+  total?: number;
+}
+
+export interface HomeInfo {
+  kind: "local" | "peer" | "boat";
+  id: string;
+  name: string;
+  online: boolean;
+  awaySince?: number;
+  queuedCount: number;
+  canMoveHere: boolean;
+  moving?: HomeMoving;
+  /** The Machines page's checklist and list, read-only, when the hub sends them (settings-model.ts machinesView). */
+  steps?: Array<{ label: string; note?: string; step?: string; tone?: string; intro?: boolean; sub?: boolean; phase?: string }>;
+  /** `tools`: whether the bot may run builds and tools there, the sentence alone (machines-tools.ts). */
+  machines?: Array<{ name: string; kind?: string; note?: string; tone?: string; tools?: string; terminalLink?: string }>;
+}
+
+/** A value of a presence line: `as: "time"` is unix ms, written as this browser's clock does. */
+export interface PresenceArg { k: string; v: string | number; as?: string }
+export interface PresenceAction { id: string; label_key: string; requires_interactive?: boolean }
+export interface PresenceMachine { mid: string; link?: string; name: string; here: boolean; online: boolean; queued: number; awaySince?: number }
+/** A bot's presence (feature `presence`, docs/PHONE-DATA.md): where it lives, where it works, its one line as a catalog key and values. */
+export interface PresenceInfo {
+  bid: string;
+  name: string;
+  home: { mid: string; name: string; kind: "cloud" | "org" | "selfhosted" | "desktop"; here: boolean; online: boolean; awaySince?: number };
+  state: string;
+  reason_code: string;
+  label_key: string;
+  args: PresenceArg[];
+  tone: string;
+  attention: boolean;
+  worksOn: PresenceMachine[];
+  standby: PresenceMachine[];
+  queued: number;
+  allowed_actions: PresenceAction[];
+  revision: string;
+}
+
+/** The fleet bar (feature `fleet`, present/fleet.rs): which version the person's machines are on, as a catalog key and values. Null for one machine. */
+export interface FleetInfo {
+  label_key: string;
+  reason_code?: string | null;
+  args: PresenceArg[];
+  tone: string;
+  calm?: boolean;
+  machines?: Array<{ mid: string; name: string; version: string; state: string; label_key?: string }>;
+  revision?: string;
+}
+
+export interface HelloFrame {
+  t: "hello";
+  proto: string;
+  hub: string;
+  name: string;
+  version: string;
+  epoch: string;
+  now: number;
+  z?: string;
+  jsonPatch?: number;
+  home?: HomeInfo;
+  presence?: PresenceInfo | null;
+  fleet?: FleetInfo | null;
+  features?: string[];
+  commands?: Array<{ word: string; label: string; desc: string }>;
+  theme?: string;
+  locale?: string;
+  notifySound?: boolean;
+  favoriteModels?: string[];
+  notice?: unknown;
+  noProvider?: NoProviderNotice | null;
+}
+
+export interface DataPush {
+  t: "d";
+  sub?: string;
+  k: string;
+  [key: string]: unknown;
+}
+
+export type JsonFrame = HelloFrame | DataPush | { t: string; [key: string]: unknown };
+export type ConnState = "connecting" | "connected" | "reconnecting" | "revoked";
+
+export class HubRpcError extends Error {
+  public code?: string;
+  public machine?: string;
+  public thread?: string;
+  constructor(message: string, opts?: { code?: string; machine?: string; thread?: string }) {
+    super(message);
+    this.name = "HubRpcError";
+    this.code = opts?.code;
+    this.machine = opts?.machine;
+    this.thread = opts?.thread;
+  }
+}
+
+interface PendingCall {
+  resolve: (v: unknown) => void;
+  reject: (e: Error) => void;
+  timer: number;
+}
+
+export class HubClient {
+  private ws: WebSocket | null = null;
+  private nextId = 1;
+  private pending = new Map<number, PendingCall>();
+  private state: ConnState = "connecting";
+  private reconnectDelay = 500;
+  private reconnectTimer: number | null = null;
+  private closed = false;
+  private requests: JsonPatch | null = null;
+  private replies: JsonPatch | null = null;
+  private inflater: RawInflater | null = null;
+  private textDecoder = new TextDecoder();
+
+  public hello: HelloFrame | null = null;
+  /** The hub said it is restarting (`hub.restarting`, docs/PHONE-DATA.md, Restarts): what it said and when; gone at the next hello. */
+  public restarting: { reason: string; build: string; text: string; at: number } | null = null;
+  private features = new Set<string>();
+
+  private stateListeners = new Set<(s: ConnState, hello: HelloFrame | null) => void>();
+  private frameListeners = new Set<(f: JsonFrame) => void>();
+  private binaryListeners = new Set<(buf: ArrayBuffer) => void>();
+
+  public connect(): void {
+    this.closed = false;
+    this.openSocket();
+  }
+
+  public disconnect(): void {
+    this.closed = true;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.ws?.close();
+    this.ws = null;
+  }
+
+  public getState(): ConnState {
+    return this.state;
+  }
+
+  public hasFeature(name: string): boolean {
+    return this.features.has(name);
+  }
+
+  public onState(fn: (s: ConnState, hello: HelloFrame | null) => void): () => void {
+    this.stateListeners.add(fn);
+    return () => { this.stateListeners.delete(fn); };
+  }
+
+  public onFrame(fn: (f: JsonFrame) => void): () => void {
+    this.frameListeners.add(fn);
+    return () => { this.frameListeners.delete(fn); };
+  }
+
+  public onBinary(fn: (buf: ArrayBuffer) => void): () => void {
+    this.binaryListeners.add(fn);
+    return () => { this.binaryListeners.delete(fn); };
+  }
+
+  public rpc<T = Record<string, unknown>>(method: string, params: Record<string, unknown> = {}, timeoutMs = 20_000): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        reject(new Error("Not connected to hub"));
+        return;
+      }
+      const id = this.nextId++;
+      const t0 = DEV_PROFILE ? performance.now() : 0;
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`RPC timeout: ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: DEV_PROFILE ? (v: unknown) => { devRecord("rpc." + method, performance.now() - t0); (resolve as (v: unknown) => void)(v); } : resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+      const text = JSON.stringify({ id, m: method, p: params });
+      this.ws.send(this.requests?.request(text) ?? text);
+    });
+  }
+
+  private setState(next: ConnState): void {
+    this.state = next;
+    for (const fn of this.stateListeners) fn(next, this.hello);
+  }
+
+  private rejectAllPending(reason: string): void {
+    for (const [, p] of this.pending) {
+      window.clearTimeout(p.timer);
+      p.reject(new Error(reason));
+    }
+    this.pending.clear();
+  }
+
+  private openSocket(): void {
+    if (this.closed) return;
+    this.requests = this.replies = null;
+    this.inflater = null;
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${window.location.host}/ws?data=1&enc=json&z=deflate`;
+    const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    this.ws = ws;
+
+    const handleJson = (text: string): void => {
+      if (DEV_PROFILE) { const t0 = performance.now(); try { handleJsonInner(text); } finally { devRecord("ws.frame", performance.now() - t0); } return; }
+      handleJsonInner(text);
+    };
+    const handleJsonInner = (text: string): void => {
+      let frame: JsonFrame;
+      try {
+        frame = JSON.parse(text) as JsonFrame;
+      } catch {
+        return;
+      }
+      if (frame.t === "hub.restarting") {
+        this.restarting = { reason: String(frame.reason ?? ""), build: String(frame.build ?? ""), text: String(frame.text ?? ""), at: Date.now() };
+      }
+      if (frame.t === "hello") {
+        this.restarting = null;
+        this.hello = frame as HelloFrame;
+        this.features = new Set(this.hello.features ?? []);
+        this.inflater = this.hello.z === "deflate" ? new RawInflater() : null;
+        if (this.inflater && this.hello.jsonPatch === 1) {
+          this.requests = new JsonPatch();
+          this.replies = new JsonPatch();
+        }
+        this.reconnectDelay = 500;
+        this.setState("connected");
+      } else if (frame.t === "reply" && typeof frame.id === "number") {
+        const call = this.pending.get(frame.id);
+        if (call) {
+          this.pending.delete(frame.id);
+          window.clearTimeout(call.timer);
+          if (frame.ok) {
+            call.resolve(frame.result ?? {});
+          } else {
+            const errObj = frame.error;
+            const msg =
+              typeof errObj === "string"
+                ? errObj
+                : (errObj && typeof errObj === "object" && "message" in errObj)
+                  ? String((errObj as { message: unknown }).message)
+                  : "Request failed";
+            const code = typeof frame.errorCode === "string" ? frame.errorCode : undefined;
+            const machine = typeof frame.machine === "string" ? frame.machine : undefined;
+            const thread = typeof frame.thread === "string" ? frame.thread : undefined;
+            call.reject(new HubRpcError(msg, { code, machine, thread }));
+          }
+        }
+        return;
+      }
+      for (const fn of this.frameListeners) fn(frame);
+    };
+
+    ws.addEventListener("message", (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        if (this.inflater) {
+          let raw: Uint8Array;
+          try {
+            const b = new Uint8Array(ev.data);
+            raw = this.replies ? this.replies.reply(b, (x, max) => this.inflater!.feed(x, max)) : this.inflater.feed(b);
+          } catch {
+            // Broken deflate stream: close and reconnect.
+            ws.close();
+            return;
+          }
+          // Treat frames starting with '{' (0x7b) as JSON text; everything else (plots, binary CBOR) goes to binary listeners.
+          if (raw.length > 0 && raw[0] === 0x7b) {
+            handleJson(this.textDecoder.decode(raw));
+          } else {
+            const copy = new Uint8Array(raw).buffer;
+            for (const fn of this.binaryListeners) fn(copy);
+          }
+          return;
+        }
+        for (const fn of this.binaryListeners) fn(ev.data);
+        return;
+      }
+      if (typeof ev.data !== "string") return;
+      handleJson(ev.data);
+    });
+
+    ws.addEventListener("close", (ev) => {
+      if (this.ws === ws) this.ws = null;
+      this.rejectAllPending("Connection closed");
+      if (this.closed) return;
+
+      // Explicit unauthorized/revoked close codes return immediately to pairing page.
+      if (ev.code === 4001 || ev.code === 4401 || ev.code === 1008) {
+        this.handleRevoked();
+        return;
+      }
+      void this.probeSessionOrReconnect();
+    });
+
+    ws.addEventListener("error", () => {
+      // close event follows and handles reconnect/revocation
+    });
+  }
+
+  private async probeSessionOrReconnect(): Promise<void> {
+    try {
+      // Probe root with no-store; if revoked/expired, hub returns 401 or serves pair.html.
+      const res = await fetch("/", {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (res.status === 401 || res.status === 403) {
+        this.handleRevoked();
+        return;
+      }
+      if (res.ok) {
+        const html = await res.text();
+        if (html.includes('id="pair-root"')) {
+          this.handleRevoked();
+          return;
+        }
+      }
+    } catch {
+      // Network hiccup: fall through to reconnect
+    }
+    this.setState("reconnecting");
+    const delay = this.reconnectDelay;
+    this.reconnectDelay = Math.min(8000, Math.round(this.reconnectDelay * 1.6));
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      this.openSocket();
+    }, delay);
+  }
+
+  private handleRevoked(): void {
+    this.closed = true;
+    this.setState("revoked");
+    window.location.replace("/");
+  }
+}

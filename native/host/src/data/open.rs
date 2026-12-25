@@ -1,0 +1,336 @@
+//! One-round-trip reads by hashed parts (docs/PHONE-DATA.md, Parts and their hashes): `thread.open` and `shell.sync`.
+//! Each part of a screen goes with a short hash of it as sent; a client that holds a part sends its hash back in `have`, and the part is left out. The parts are
+//! what the single reads answer (`thread.entries`, `thread.work`, `thread.queue`, `thread.buy`, `viewer.rail`, the lists), read by those same handlers, so a
+//! bundled read and its pieces can never disagree.
+use super::*;
+use sha2::{Digest, Sha256};
+
+/// A part's hash: the first 8 bytes of SHA-256 over its JSON, as hex. Opaque to clients.
+/// Streams JSON directly into the hasher without allocating an intermediate `String`.
+fn part_hash(v: &impl serde::Serialize) -> String {
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.0.update(buf); Ok(buf.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut w = HashWriter(Sha256::new());
+    let _ = serde_json::to_writer(&mut w, v);
+    hex::encode(&w.0.finalize()[..8])
+}
+fn held<'a>(have: &'a Value, key: &str) -> Option<&'a str> { have.get(key).and_then(Value::as_str) }
+/// A part into a reply: its hash into `h` under `key`, the part itself under `wire` unless the client holds it as it is. Whether it was sent.
+fn put(out: &mut serde_json::Map<String, Value>, h: &mut serde_json::Map<String, Value>, have: &Value, key: &str, wire: &str, v: Value) -> bool {
+    let x = part_hash(&v); let send = held(have, key) != Some(x.as_str());
+    if send { out.insert(wire.into(), v); }
+    h.insert(key.into(), json!(x)); send
+}
+
+fn take_field(page: &mut Value, key: &str) -> Value {
+    page.as_object_mut().and_then(|o| o.remove(key)).unwrap_or(Value::Null)
+}
+
+fn take_array(page: &mut Value, key: &str) -> Vec<Value> {
+    match take_field(page, key) { Value::Array(rows) => rows, _ => Vec::new() }
+}
+
+/// Maximum log delta lines scanned to prove a thread was untouched since `sinceSeq`.
+const THREAD_FAST_SCAN_MAX: u64 = 512;
+
+/// `thread.open {thread, limit?, have?, sinceSeq?, epoch?}` → `{sub, thread?, ids?, entries, next?, work?, queue?, buy?, rail?, h?, seq, epoch, unchanged?}`:
+/// subscribes (as `subscribe {topic:"thread"}`) and answers the newest page and the panels, each part only when the client's hash for it differs.
+/// When `epoch` matches `hub.epoch`, `sinceSeq` is valid, the thread is local and idle, and no log line since `sinceSeq` touched `thread`, returns
+/// `{sub, seq, epoch, unchanged: true, entries: []}` immediately without re-reading entries or panels.
+pub(super) async fn thread_open(hub: &Arc<Hub>, c: &mut Conn, subs: &mut Subs, p: &Value, is_browser: bool) -> Result<Value, Value> {
+    let th = s(p, "thread").to_string();
+    let is_far = hub.far().map_or(false, |f| f.has(&th));
+    let (known, is_running) = {
+        let m = hub.model().await;
+        match m.threads.get(&th).filter(|t| !t.deleted) {
+            Some(t) => (true, t.turn == "running"),
+            None => (is_far, false),
+        }
+    };
+    if !known { return Err(err("unknown thread")) }
+    let before_seq = hub.store.len() as u64;
+    // Opening a local thread marks its newest reply read (same as view.open), so Recently finished clears Unread across Web/iOS/Android.
+    let mut read_marked = false;
+    if !is_far {
+        if let Some(pol) = crate::statehost::policies() {
+            let evs = pol.read(&th, crate::hub::now_ms() / 1000).await;
+            if !evs.is_empty() { let _ = hub.commit_many(&evs).await; read_marked = true; }
+        }
+    }
+    let after_seq = hub.store.len() as u64;
+    let have = p.get("have").filter(|h| h.is_object()).cloned().unwrap_or(json!({}));
+    if !is_far && !is_running && !read_marked
+        && p["epoch"].as_str() == Some(hub.epoch.as_str())
+        && held(&have, "@thread").is_some()
+        && held(&have, "@ids").is_some()
+        && held(&have, "@work").is_some()
+        && held(&have, "@queue").is_some()
+    {
+        if let Some(since_seq) = p["sinceSeq"].as_u64() {
+            if since_seq <= before_seq && before_seq - since_seq <= THREAD_FAST_SCAN_MAX {
+                let untouched = if since_seq == before_seq {
+                    true
+                } else {
+                    match hub.store.range(since_seq as usize, before_seq as usize) {
+                        Ok(lines) => !lines.iter().any(|l| {
+                            l.contains(&th) || l.contains("\"AskClosed\"") || l.contains("secret.ask")
+                        }),
+                        Err(_) => false,
+                    }
+                };
+                if untouched {
+                    // Verify ephemeral in-memory work/queue state also matches the client's hashes.
+                    let w = call(hub, c, "thread.work", &json!({"thread": th}), is_browser).await.unwrap_or(Value::Null);
+                    let q = call(hub, c, "thread.queue", &json!({"thread": th}), is_browser).await.unwrap_or(Value::Null);
+                    if held(&have, "@work") == Some(part_hash(&w).as_str())
+                        && held(&have, "@queue") == Some(part_hash(&q).as_str())
+                        && hub.store.len() as u64 == after_seq
+                    {
+                        subs.next += 1;
+                        subs.subs.push((subs.next, Topic::Thread(th.clone())));
+                        if hub.store.len() as u64 == after_seq {
+                            return Ok(json!({
+                                "sub": subs.next,
+                                "seq": after_seq,
+                                "epoch": hub.epoch,
+                                "unchanged": true,
+                                "entries": []
+                            }));
+                        }
+                        // An event landed concurrently; drop the speculative sub and fall through to full hash-diff.
+                        subs.subs.pop();
+                    }
+                }
+            }
+        }
+    }
+    let mut page = entries(hub, &json!({"thread": th, "limit": limit_of(p, 40, 32)})).await?;
+    let mut panels = serde_json::Map::new();
+    for (key, m) in [("work", "thread.work"), ("queue", "thread.queue"), ("buy", "thread.buy"), ("rail", "viewer.rail")] {
+        // a panel this thread has none of (no folder for a rail) is null, never a failed open
+        let v = call(hub, c, m, &json!({"thread": th}), is_browser).await.unwrap_or(Value::Null);
+        panels.insert(key.into(), v);
+    }
+    let final_seq = hub.store.len() as u64;
+    // subscribed once the reads are done: the pushes after this are news to what was read
+    subs.next += 1; subs.subs.push((subs.next, Topic::Thread(th.clone()))); far_seed(hub, subs, &th);
+    let (mut out, mut h) = (serde_json::Map::new(), serde_json::Map::new());
+    out.insert("sub".into(), json!(subs.next));
+    out.insert("seq".into(), json!(final_seq));
+    out.insert("epoch".into(), json!(hub.epoch));
+    put(&mut out, &mut h, &have, "@thread", "thread", take_field(&mut page, "thread"));
+    let list = take_array(&mut page, "entries");
+    let ids = Value::Array(list.iter().map(|e| e["id"].clone()).collect());
+    if put(&mut out, &mut h, &have, "@ids", "ids", ids) { out.insert("next".into(), take_field(&mut page, "next")); }
+    // an entry's hash rides on the entry (`h`), not in the reply's `h`: the client keeps it with the entry, and a warm open costs no list of them
+    let sent: Vec<Value> = list.into_iter().filter_map(|mut e| { let x = part_hash(&e); let id = e["id"].as_str().unwrap_or("").to_string();
+        (held(&have, &id) != Some(x.as_str())).then(|| { e["h"] = json!(x); e }) }).collect();
+    out.insert("entries".into(), Value::Array(sent));
+    for key in ["work", "queue", "buy", "rail"] { let v = panels.remove(key).unwrap_or(Value::Null); put(&mut out, &mut h, &have, &format!("@{key}"), key, v); }
+    out.insert("h".into(), Value::Object(h));
+    Ok(Value::Object(out))
+}
+
+/// `shell.sync {have?, settled?=25, open?, sinceSeq?, epoch?}` → `{projects?, threads?, sections?, removed?, h?, sub, seq, epoch, unchanged?}`:
+/// the sidebar in one reply, and a `lists` subscription. Per project its active and pinned threads and its newest `settled` settled ones; an idle child
+/// (a subagent, a subthread) only with its parent listed. A project goes again, with all of its listed threads, only when the hash of the two together
+/// differs from the client's (`have["p:<id>"]`); `removed` names the held projects that are gone.
+/// When `epoch` matches `hub.epoch`, `sinceSeq == store.len()`, there are no linked far machines, and `@sections`/`@open` match, returns
+/// `{sub, seq, epoch, unchanged: true}` immediately without re-scanning projects, threads, or sidebar sections.
+pub(super) async fn shell_sync(hub: &Arc<Hub>, c: &mut Conn, subs: &mut Subs, p: &Value, is_browser: bool) -> Result<Value, Value> {
+    let have = p.get("have").filter(|h| h.is_object()).cloned().unwrap_or(json!({}));
+    let settled_n = p["settled"].as_u64().map_or(25, |n| (n as usize).clamp(1, 200));
+    let mut sec_q = json!({});
+    if p.get("open").is_some_and(Value::is_array) { sec_q["open"] = p["open"].clone(); }
+    if p["machine"].as_str().is_some_and(|m| !m.is_empty()) { sec_q["machine"] = p["machine"].clone(); }
+    let open_hash = part_hash(&json!([sec_q, settled_n]));
+    let cur_seq = hub.store.len() as u64;
+    if hub.far().is_none()
+        && p["epoch"].as_str() == Some(hub.epoch.as_str())
+        && p["sinceSeq"].as_u64() == Some(cur_seq)
+        && held(&have, "@sections").is_some()
+        && held(&have, "@open") == Some(open_hash.as_str())
+    {
+        let any_running = hub.model().await.threads.values().any(|t| !t.deleted && t.turn == "running");
+        if !any_running && hub.store.len() as u64 == cur_seq {
+            subs.next += 1;
+            subs.subs.push((subs.next, Topic::Lists));
+            if hub.store.len() as u64 == cur_seq {
+                return Ok(json!({
+                    "sub": subs.next,
+                    "seq": cur_seq,
+                    "epoch": hub.epoch,
+                    "unchanged": true
+                }));
+            }
+            subs.subs.pop();
+        }
+    }
+    let mut projects: Vec<Value> = vec![]; let mut before = Value::Null;
+    loop { // every project, a page at a time
+        let mut q = json!({"limit": 200}); if !before.is_null() { q["before"] = before; }
+        let mut r = call(hub, c, "projects.list", &q, is_browser).await?;
+        projects.extend(take_array(&mut r, "projects"));
+        before = take_field(&mut r, "next"); if before.is_null() || projects.len() > 2000 { break }
+    }
+    let sections = call(hub, c, "sidebar.sections", &sec_q, is_browser).await.unwrap_or(Value::Null);
+    subs.next += 1; subs.subs.push((subs.next, Topic::Lists));
+
+    let at = hub.setting("home.at").await.unwrap_or_default();
+    let farv = hub.far();
+    let moved = |id: &str, project: &str| crate::net::homemove::moved_thread(&at, id, Some(project), &|x| farv.as_ref().map_or(false, |f| f.has(x))).is_some();
+    let local_raw: Vec<(String, String, u64)> = {
+        let g = hub.model().await;
+        g.threads.iter()
+            .filter(|(id, t)| !t.deleted && !t.archived && t.project != crate::sidebar::SCRATCH && !crate::state::is_mail_run_id(id) && !moved(id, &t.project))
+            .map(|(id, t)| (id.clone(), t.project.clone(), ms(t.activity.max(t.created))))
+            .collect()
+    };
+
+    // Collect local active/settled thread keys per project in one state pass instead of 2xN threads.list calls.
+    let mut local_by_proj: HashMap<String, (Vec<(u64, String)>, Vec<(u64, String)>)> = HashMap::new();
+    let mut collect_local = |st: Option<&crate::state::State>| {
+        for (id, project, act_ms) in &local_raw {
+            if st.is_some_and(|s| s.run_hidden(id)) { continue }
+            let (_, settled, settled_at) = st.and_then(|s| s.threads.get(id)).map(shelf_flags).unwrap_or((false, false, 0));
+            let entry = local_by_proj.entry(project.clone()).or_default();
+            if settled {
+                entry.1.push((settled_at, id.clone()));
+            } else {
+                entry.0.push((*act_ms, id.clone()));
+            }
+        }
+    };
+    if crate::statehost::with_state_of(hub, |st| collect_local(Some(st)))
+        .or_else(|| crate::statehost::policies().and_then(|pol| pol.with_state(|st| collect_local(Some(st)))))
+        .is_none()
+    {
+        collect_local(None);
+    }
+
+    let (join, mut far_by_proj) = with_far(hub, "", |far, un, _| (un.far.clone(), machines::thread_keys_by_project(far, "", un.far, false)));
+
+    let mut per_project: Vec<(Value, String, Vec<String>)> = Vec::with_capacity(projects.len());
+    let mut all_ids: Vec<String> = Vec::new();
+    let mut all_seen: HashSet<String> = HashSet::new();
+    for pr in projects {
+        let id = pr["id"].as_str().unwrap_or("").to_string(); if id.is_empty() { continue }
+        let (mut active, mut settled) = local_by_proj.remove(&id).unwrap_or_default();
+        if let Some((fa, fs)) = far_by_proj.remove(&id) {
+            active.extend(fa);
+            settled.extend(fs);
+        }
+        active.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        active.truncate(200);
+        settled.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        settled.truncate(settled_n);
+        let mut ids: Vec<String> = Vec::with_capacity(active.len() + settled.len());
+        for (_, tid) in active.into_iter().chain(settled.into_iter()) {
+            if all_seen.insert(tid.clone()) { all_ids.push(tid.clone()); }
+            ids.push(tid);
+        }
+        per_project.push((pr, id, ids));
+    }
+
+    let mut snaps = { let g = hub.model().await; ThreadSnap::capture_many(hub.store.path(), &g, all_ids.iter().map(String::as_str)) };
+    previews::fill(hub, &mut snaps).await;
+    previews::trim(hub.store.path(), &snaps);
+    let asks = open_ask_counts(hub);
+    let built = thread_rows_batch_from_snaps(hub, &snaps, &all_ids, &asks, &join);
+
+    let (mut out, mut h) = (serde_json::Map::new(), serde_json::Map::new());
+    let (mut rows, mut threads, mut seen) = (vec![], vec![], HashSet::new());
+    for (pr, id, ids) in per_project {
+        let mut ts: Vec<Value> = ids.iter().filter_map(|tid| built.get(tid).cloned()).collect();
+        let listed: HashSet<String> = ts.iter().filter_map(|t| t["id"].as_str().map(str::to_string)).collect();
+        // an idle child whose parent is not listed would stand alone among the project's threads: it comes with its parent's shelf
+        ts.retain(|t| { let parent = t["parent"].as_str().unwrap_or(""); parent.is_empty() || listed.contains(parent) || t["state"] != "idle" || t["pinned"] == true });
+        let key = format!("p:{id}"); seen.insert(key.clone());
+        let x = part_hash(&(&pr, &ts));
+        if held(&have, &key) != Some(x.as_str()) { rows.push(pr); threads.extend(ts); }
+        h.insert(key, json!(x));
+    }
+    if !rows.is_empty() { out.insert("projects".into(), Value::Array(rows)); out.insert("threads".into(), Value::Array(threads)); }
+    let gone: Vec<Value> = have.as_object().into_iter().flatten().filter_map(|(k, _)| k.strip_prefix("p:").filter(|_| !seen.contains(k)).map(|i| json!(i))).collect();
+    if !gone.is_empty() { out.insert("removed".into(), Value::Array(gone)); }
+    put(&mut out, &mut h, &have, "@sections", "sections", sections);
+    h.insert("@open".into(), json!(open_hash));
+    out.insert("h".into(), Value::Object(h));
+    out.insert("sub".into(), json!(subs.next));
+    out.insert("seq".into(), json!(hub.store.len() as u64));
+    out.insert("epoch".into(), json!(hub.epoch));
+    Ok(Value::Object(out))
+}
+
+/// A subagent's view by parts (feature `subview`, `parts:1`): `{thread, key, head?, ids?, entries, h}` against the parts `have` holds. `head` is the view without its
+/// entries, `ids` its entries' ids oldest → newest, `entries` those new or changed (each with its `h`). `held` is updated to what the client holds after this.
+pub fn sub_parts(thread: &str, key: &str, view: &Value, held: &mut HashMap<String, String>) -> Value {
+    let have = Value::Object(held.iter().map(|(k, v)| (k.clone(), json!(v))).collect());
+    let (mut out, mut h) = (serde_json::Map::new(), serde_json::Map::new());
+    out.insert("thread".into(), json!(thread)); out.insert("key".into(), json!(key));
+    let mut head = view.clone(); let list = take_array(&mut head, "entries");
+    put(&mut out, &mut h, &have, "@head", "head", head);
+    put(&mut out, &mut h, &have, "@ids", "ids", Value::Array(list.iter().map(|e| e["id"].clone()).collect()));
+    let mut sent = vec![]; let mut now: HashMap<String, String> = h.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect();
+    for mut e in list {
+        let x = part_hash(&e); let id = e["id"].as_str().unwrap_or("").to_string();
+        if held.get(&id) != Some(&x) { e["h"] = json!(x); sent.push(e); }
+        now.insert(id, x);
+    }
+    out.insert("entries".into(), Value::Array(sent)); out.insert("h".into(), Value::Object(h));
+    *held = now; Value::Object(out)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_project_hash_matches_materialized_json() {
+        let project = json!({"name":"α","id":"p"});
+        for rows in [vec![], vec![json!({"id":"a","info":[null,true,"\n"]}), json!({"id":"b","n":1.25})]] {
+            let old = json!([project, rows]);
+            let pair = (&project, &rows);
+            assert_eq!(serde_json::to_vec(&pair).unwrap(), serde_json::to_vec(&old).unwrap());
+            assert_eq!(part_hash(&pair), part_hash(&old));
+        }
+    }
+
+    #[test]
+    fn owned_pages_keep_order_and_cursor_with_missing_arrays() {
+        let mut projects = vec![];
+        for (mut page, next) in [
+            (json!({"projects":[1,2],"next":"a"}), json!("a")),
+            (json!({"next":"b"}), json!("b")),
+            (json!({"projects":false,"next":"c"}), json!("c")),
+            (json!({"projects":[3]}), Value::Null),
+        ] {
+            projects.extend(take_array(&mut page, "projects"));
+            assert_eq!(take_field(&mut page, "next"), next);
+        }
+        assert_eq!(Value::Array(projects), json!([1,2,3]));
+        let mut page = json!({"thread":{"id":"t"},"next":42});
+        assert_eq!(take_field(&mut page, "thread"), json!({"id":"t"}));
+        assert!(take_array(&mut page, "entries").is_empty());
+        assert_eq!(take_field(&mut page, "next"), json!(42));
+    }
+
+    #[test]
+    fn sub_parts_preserves_cold_and_held_reply_bytes() {
+        let view = json!({"title":"T","entries":[{"id":"a","text":"hello"}],"next":7});
+        let head = json!({"title":"T","next":7});
+        let hashes = json!({"@head":part_hash(&head),"@ids":part_hash(&json!(["a"]))});
+        let cold = json!({"thread":"t","key":"k","head":head,"ids":["a"],
+            "entries":[{"id":"a","text":"hello","h":part_hash(&view["entries"][0])}],"h":hashes});
+        let warm = json!({"thread":"t","key":"k","entries":[],"h":hashes});
+        let mut held = HashMap::new();
+        for expected in [cold, warm] {
+            let actual = sub_parts("t", "k", &view, &mut held);
+            assert_eq!(serde_json::to_vec(&actual).unwrap(), serde_json::to_vec(&expected).unwrap());
+        }
+    }
+}

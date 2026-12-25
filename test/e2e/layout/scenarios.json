@@ -1,0 +1,729 @@
+{
+ "scenarios": [
+  {
+   "name": "home",
+   "present": ["empty-starter-0"],
+   "gate": ["thread"],
+   "steps": [
+    {
+     "select": 0
+    }
+   ]
+  },
+  {
+   "name": "sidebar-fold",
+   "present": ["side-strip"],
+   "steps": [
+    {
+     "click": "ui:Fold sidebar"
+    },
+    {
+     "wait": 600
+    }
+   ],
+   "after": [
+    {
+     "click": "ui:Fold sidebar"
+    },
+    {
+     "wait": 400
+    }
+   ]
+  },
+  {
+   "name": "picker",
+   "steps": [
+    {
+     "select": 0
+    },
+    {
+     "wait": 500
+    },
+    {
+     "click": "ui:Model"
+    },
+    {
+     "wait": 1500
+    }
+   ],
+   "after": [
+    {
+     "escape": true
+    },
+    {
+     "wait": 500
+    }
+   ],
+   "onscreen": [
+    "picker"
+   ],
+   "present": [
+    "pick-m-0"
+   ],
+   "min_w": {
+    "picker-list": 160
+   }
+  },
+  {
+   "name": "palette",
+   "present": ["palette-list"],
+   "steps": [
+    {
+     "click": "ui:Jump or run a command"
+    },
+    {
+     "wait": 800
+    }
+   ],
+   "after": [
+    {
+     "escape": true
+    },
+    {
+     "wait": 400
+    }
+   ]
+  },
+  {
+   "name": "thread-menu",
+   "steps": [
+    {
+     "select": 0
+    },
+    {
+     "wait": 500
+    },
+    {
+     "click": "ui:Thread menu"
+    },
+    {
+     "wait": 800
+    }
+   ],
+   "after": [
+    {
+     "escape": true
+    },
+    {
+     "wait": 400
+    }
+   ]
+  },
+  {
+   "name": "hub-menu",
+   "steps": [
+    {
+     "click": "hub:menu"
+    },
+    {
+     "wait": 800
+    }
+   ],
+   "after": [
+    {
+     "escape": true
+    },
+    {
+     "wait": 400
+    }
+   ]
+  },
+  {
+   "name": "improvements",
+   "steps": [
+    {
+     "click": "ui:Improvements"
+    },
+    {
+     "wait": 1000
+    }
+   ],
+   "after": [
+    {
+     "escape": true
+    },
+    {
+     "wait": 400
+    }
+   ]
+  },
+  {
+   "name": "settings-open",
+   "present": ["set-row-theme"],
+   "gate": ["settings"],
+   "steps": [
+    {
+     "open_settings": true
+    },
+    {
+     "wait": 1500
+    }
+   ]
+  },
+  {
+   "name": "settings-appearance",
+   "steps": [
+    {
+     "click": "set-nav:appearance"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-notifications",
+   "text": ["Approvals"],
+   "gate": ["settings"],
+   "steps": [
+    {
+     "click": "set-nav:notifications"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-notifications-adv",
+   "steps": [
+    {
+     "click": "set-nav:notifications"
+    },
+    {
+     "wait": 900
+    },
+    {
+     "click": "set-adv:notifications",
+     "within": 3000
+    },
+    {
+     "wait": 900
+    }
+   ],
+   "after": [
+    {
+     "click": "set-adv:notifications"
+    },
+    {
+     "wait": 500
+    }
+   ],
+   "text": [
+    "Webhook"
+   ]
+  },
+  {
+   "name": "settings-search",
+   "steps": [
+    {
+     "pointer": "set-search"
+    },
+    {
+     "wait": 300
+    },
+    {
+     "keys": "q u i e t"
+    },
+    {
+     "wait": 900
+    }
+   ],
+   "after": [
+    {
+     "escape": true
+    },
+    {
+     "wait": 400
+    },
+    {
+     "action": [
+      "settings-page",
+      "notifications"
+     ]
+    },
+    {
+     "wait": 600
+    }
+   ],
+   "text": [
+    "Quiet hours",
+    "found"
+   ]
+  },
+  {
+   "name": "settings-threads",
+   "steps": [
+    {
+     "click": "set-nav:threads"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-keyboard",
+   "gate_present": ["bind-side", "bind-send", "bind-none"],
+   "steps": [
+    {
+     "click": "set-nav:@keys"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-mouse",
+   "steps": [
+    {
+     "click": "set-nav:general"
+    },
+    {
+     "wait": 600
+    },
+    {
+     "pointer": "set-search"
+    },
+    {
+     "wait": 300
+    },
+    {
+     "keys": "z o o m"
+    },
+    {
+     "wait": 700
+    }
+   ],
+   "text": [
+    "Zoom direction",
+    "found"
+   ]
+  },
+  {
+   "name": "settings-mouse-adv",
+   "steps": [
+    {
+     "keys": "enter"
+    },
+    {
+     "wait": 900
+    }
+   ],
+   "after": [
+    {
+     "escape": true
+    },
+    {
+     "wait": 400
+    }
+   ],
+   "text": [
+    "Board and schematic: each input"
+   ],
+   "onscreen": [
+    "set-row-zoom-direction"
+   ]
+  },
+  {
+   "name": "settings-accounts",
+   "present": ["acct-add-claude"],
+   "gate": ["settings"],
+   "steps": [
+    {
+     "click": "set-nav:@accounts"
+    },
+    {
+     "wait": 900
+    },
+    {
+     "click": "set-adv:accounts/add"
+    },
+    {
+     "wait": 300
+    }
+   ]
+  },
+  {
+   "name": "settings-agents",
+   "text": ["Show thinking"],
+   "gate": ["settings"],
+   "steps": [
+    {
+     "click": "set-nav:agents"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-keys",
+   "steps": [
+    {
+     "click": "set-nav:keys"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-mcp",
+   "steps": [
+    {
+     "click": "set-nav:mcp"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-rules",
+   "steps": [
+    {
+     "click": "set-nav:rules"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-voice",
+   "text": ["Speech to text"],
+   "gate": ["settings"],
+   "steps": [
+    {
+     "click": "set-nav:voice"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-usage",
+   "steps": [
+    {
+     "click": "set-nav:usage"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-cad",
+   "steps": [
+    {
+     "click": "set-nav:cad"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-browser",
+   "steps": [
+    {
+     "click": "set-nav:browser"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-ordering",
+   "steps": [
+    {
+     "click": "set-nav:ordering"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-devices",
+   "steps": [
+    {
+     "click": "set-nav:devices"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-machines",
+   "text": ["Pair another computer"],
+   "gate": ["settings"],
+   "steps": [
+    {
+     "click": "set-nav:machines"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-hubs",
+   "steps": [
+    {
+     "click": "set-nav:@hubs"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-setup",
+   "steps": [
+    {
+     "click": "set-nav:setup"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-privacy",
+   "steps": [
+    {
+     "click": "set-nav:privacy"
+    },
+    {
+     "wait": 900
+    }
+   ]
+  },
+  {
+   "name": "settings-about",
+   "text": ["Update channel"],
+   "gate": ["settings"],
+   "steps": [
+    {
+     "click": "set-nav:about"
+    },
+    {
+     "wait": 900
+    }
+   ],
+   "after": [
+    {
+     "escape": true
+    },
+    {
+     "wait": 500
+    }
+   ]
+  },
+  {
+   "name": "viewer-board",
+   "present": ["hist-bar"],
+   "gate": ["thread"],
+   "steps": [
+    {
+     "click": "rail:Board"
+    },
+    {
+     "wait": 2500
+    }
+   ],
+   "after": [
+    {
+     "click": "rail:Board"
+    },
+    {
+     "wait": 600
+    }
+   ]
+  },
+  {
+   "name": "viewer-schematic",
+   "present": ["hist-bar"],
+   "gate": ["thread"],
+   "steps": [
+    {
+     "click": "rail:Schematic"
+    },
+    {
+     "wait": 2500
+    }
+   ],
+   "after": [
+    {
+     "click": "rail:Schematic"
+    },
+    {
+     "wait": 600
+    }
+   ]
+  },
+  {
+   "name": "viewer-3d",
+   "present": ["viewer-body"],
+   "gate": ["thread"],
+   "steps": [
+    {
+     "click": "rail:3D"
+    },
+    {
+     "wait": 2500
+    }
+   ],
+   "after": [
+    {
+     "click": "rail:3D"
+    },
+    {
+     "wait": 600
+    }
+   ]
+  },
+  {
+   "name": "viewer-mech",
+   "present": ["solidcraft-pane"],
+   "gate": ["thread"],
+   "steps": [
+    {
+     "click": "rail:Mech"
+    },
+    {
+     "wait": 2500
+    }
+   ],
+   "after": [
+    {
+     "click": "rail:Mech"
+    },
+    {
+     "wait": 600
+    }
+   ]
+  },
+  {
+   "name": "viewer-files",
+   "present": ["files-list"],
+   "gate": ["thread"],
+   "steps": [
+    {
+     "click": "rail:Files"
+    },
+    {
+     "wait": 2500
+    }
+   ],
+   "after": [
+    {
+     "click": "rail:Files"
+    },
+    {
+     "wait": 600
+    }
+   ]
+  },
+  {
+   "name": "viewer-diff",
+   "present": ["viewer-body"],
+   "gate": ["thread"],
+   "steps": [
+    {
+     "click": "rail:Diff"
+    },
+    {
+     "wait": 2500
+    }
+   ],
+   "after": [
+    {
+     "click": "rail:Diff"
+    },
+    {
+     "wait": 600
+    }
+   ]
+  },
+  {
+   "name": "viewer-review",
+   "present": ["review-panel"],
+   "gate_present": ["checks-rows"],
+   "gate": ["thread"],
+   "steps": [
+    {
+     "click": "rail:Review"
+    },
+    {
+     "wait": 2500
+    }
+   ],
+   "after": [
+    {
+     "click": "rail:Review"
+    },
+    {
+     "wait": 600
+    }
+   ]
+  },
+  {
+   "name": "viewer-terminal",
+   "steps": [
+    {
+     "click": "rail:Terminal"
+    },
+    {
+     "wait": 2500
+    }
+   ],
+   "after": [
+    {
+     "click": "rail:Terminal"
+    },
+    {
+     "wait": 600
+    }
+   ]
+  },
+  {
+   "name": "streaming",
+   "text": ["zqtool"],
+   "gate": ["thread"],
+   "steps": [
+    {
+     "select": 1
+    },
+    {
+     "type": "zqtool lay out the layout checks"
+    },
+    {
+     "send": true
+    },
+    {
+     "wait": 3000
+    }
+   ]
+  },
+  {
+   "name": "replies",
+   "gate": ["thread"],
+   "steps": [
+    {
+     "action": ["select", "t9"]
+    },
+    {
+     "wait": 4000
+    }
+   ],
+   "text": ["thanks"]
+  }
+ ]
+}

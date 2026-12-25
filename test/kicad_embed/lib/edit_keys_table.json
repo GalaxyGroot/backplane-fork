@@ -1,0 +1,235 @@
+{
+  "about": "The edit-keys table: one definition for Linux (embed_edit_keys_e2e.sh), macOS (mac_pane_e2e.py) and Windows (win_embed_e2e.py). Each row is pressed with real OS key events (XTest, CGEvent/VNC, SendInput) with the keyboard in the embedded editor's canvas (a click on an empty part of it first), in the PCB editor and then the schematic editor. Verdicts: works, nothing (no edit event, no file change, no window within wait_s), wrong (something else happened: the opposite edit, an agent's item undone, a file not written, another window). Judged only from KiCad's own edit events (ET_DOCUMENT_EDITED, its detail's created and deleted counts; ET_SELECTION_CHANGED), KiCad's windows and the files on disk, never pixels and never the modified flag (its event trails the edit). Rows marked gating fail the suite on anything but works; a nothing on undo, redo, cut/copy/paste, delete or save goes to the lead and the integrator at once.",
+  "setup": "Each row starts from the full board (or sheet): what a row deletes is undone with Ctrl+Z / Cmd+Z only after the undo rows have passed; when undo is nothing the rows that need it are judged on a fresh copy or ordered to need no undo (say which).",
+  "wait_s": 4,
+  "rows": [
+    {
+      "id": "select_all",
+      "keys": {
+        "linux": "Ctrl+A",
+        "windows": "Ctrl+A",
+        "macos": "Cmd+A"
+      },
+      "works": "KiCad's selection holds more than one item: GetSelection's count (Linux), or from ET_SELECTION_CHANGED its references plus nets (the schematic's references count symbols only)",
+      "gating": true
+    },
+    {
+      "id": "delete",
+      "keys": {
+        "linux": "Delete",
+        "windows": "Delete",
+        "macos": "fn+Delete (forward delete)"
+      },
+      "after": "select_all",
+      "works": "an edit with deleted > 0 and created = 0",
+      "gating": true
+    },
+    {
+      "id": "backspace",
+      "keys": {
+        "linux": "BackSpace",
+        "windows": "Backspace",
+        "macos": "Delete (⌫)"
+      },
+      "after": "select_all",
+      "works": "an edit with deleted > 0 and created = 0",
+      "gating": true
+    },
+    {
+      "id": "undo",
+      "keys": {
+        "linux": "Ctrl+Z",
+        "windows": "Ctrl+Z",
+        "macos": "Cmd+Z"
+      },
+      "after": "the person's own delete of everything",
+      "works": "an edit with created > 0 (the deleted items back)",
+      "wrong": "an edit with deleted > 0",
+      "gating": true
+    },
+    {
+      "id": "redo",
+      "keys": {
+        "linux": "Ctrl+Y",
+        "windows": "Ctrl+Y",
+        "macos": "Cmd+Shift+Z (stock KiCad's redo on macOS; Cmd+Y is not bound)"
+      },
+      "after": "undo",
+      "works": "an edit with deleted > 0 (the delete again)",
+      "wrong": "an edit with created > 0",
+      "gating": true,
+      "when": "pressed after KiCad's check that follows the undo has reported (ET_CHECKS_DONE), as a person who pauses would; bp.13 3a19ebb5bb empties the redo list there (redo at once still works)"
+    },
+    {
+      "id": "redo_shift_z",
+      "keys": {
+        "linux": "Ctrl+Shift+Z",
+        "windows": "Ctrl+Shift+Z",
+        "macos": "Cmd+Shift+Z"
+      },
+      "after": "undo",
+      "works": "an edit with deleted > 0 (the delete again)",
+      "wrong": "an edit with created > 0",
+      "gating": {
+        "macos": true,
+        "linux": false,
+        "windows": false
+      },
+      "when": "pressed after KiCad's check that follows the undo has reported (ET_CHECKS_DONE), as a person who pauses would; bp.13 3a19ebb5bb empties the redo list there (redo at once still works)",
+      "linux_windows": "informational: record what the chord did, never gate. Stock KiCad binds redo to Ctrl+Y on Linux and Windows and to Cmd+Shift+Z on macOS only; in the PCB editor Ctrl+Shift+Z is Draw Filled Zones (end it with Escape). The lead, Nov 17: no new binding."
+    },
+    {
+      "id": "copy_paste",
+      "keys": {
+        "linux": "Ctrl+C, Escape, Ctrl+V, a click on the canvas",
+        "windows": "Ctrl+C, Escape, Ctrl+V, a click",
+        "macos": "Cmd+C, Escape, Cmd+V, a click"
+      },
+      "after": "select_all",
+      "works": "an edit with created > 0 after the click (KiCad places a paste where the pointer is)",
+      "gating": true
+    },
+    {
+      "id": "cut",
+      "keys": {
+        "linux": "Ctrl+X",
+        "windows": "Ctrl+X",
+        "macos": "Cmd+X"
+      },
+      "after": "select_all",
+      "works": "an edit with deleted > 0",
+      "gating": true
+    },
+    {
+      "id": "cut_paste",
+      "keys": {
+        "linux": "Ctrl+V, a click",
+        "windows": "Ctrl+V, a click",
+        "macos": "Cmd+V, a click"
+      },
+      "after": "cut",
+      "works": "an edit with created > 0 (what was cut comes back)",
+      "gating": true
+    },
+    {
+      "id": "save",
+      "keys": {
+        "linux": "Ctrl+S",
+        "windows": "Ctrl+S",
+        "macos": "Cmd+S"
+      },
+      "after": "an unsaved edit of the person's",
+      "works": "the document's file on disk changes (mtime and content)",
+      "gating": true
+    },
+    {
+      "id": "find",
+      "keys": {
+        "linux": "Ctrl+F",
+        "windows": "Ctrl+F",
+        "macos": "Cmd+F"
+      },
+      "works": "KiCad's Find dialog is shown (a new window of KiCad's titled Find); Escape closes it",
+      "gating": true
+    },
+    {
+      "id": "per_actor_undo",
+      "keys": {
+        "linux": "Ctrl+Z",
+        "windows": "Ctrl+Z",
+        "macos": "Cmd+Z"
+      },
+      "editor": "pcb",
+      "after": "the person deletes everything, then an agent commits a track through the hub's kicad_ipc (save: false)",
+      "works": "an edit with created > 0 and deleted = 0 (the person's delete undone), and after Ctrl+S / Cmd+S the saved .kicad_pcb holds the agent's track: both \"(start 120 100)\" and \"(end 140 100)\"",
+      "wrong": "the agent's track deleted (an edit with deleted > 0, or the saved file without it)",
+      "gating": true
+    },
+    {
+      "id": "undo_markers",
+      "keys": {
+        "linux": "Ctrl+A, Delete, Ctrl+Z, Ctrl+Y, Ctrl+Z",
+        "windows": "Ctrl+A, Delete, Ctrl+Z, Ctrl+Y, Ctrl+Z",
+        "macos": "Cmd+A, fn+Delete, Cmd+Z, Cmd+Shift+Z (Cmd+Y is n/a on macOS), Cmd+Z"
+      },
+      "after": "a check run (DRC / ERC) so its markers are on the canvas and in select all",
+      "works": "with a check run and an agent's read through the hub (kicad_ipc GetItems) between each step: every real item back at each undo (GetItems counts per kind, markers aside, equal to the start), all deleted at the delete and the redo, every agent read answered, and no new KiCad window (dialog) at any point",
+      "wrong": "a real item missing after an undo, a dialog, or an agent read refused",
+      "gating": true,
+      "since": "fork d2ce4ba5c6 (the undo-markers fix)",
+      "how": "Linux and Windows count and check over KiCad's socket (GetItems, RunChecks); macOS reaches KiCad only through the hub, so its counts are the hub's kicad_ipc GetItems (that call is also the agent read) and its check the hub's RunChecks (ET_CHECKS_DONE)"
+    },
+    {
+      "id": "redo_after_check",
+      "keys": {
+        "linux": "Ctrl+A, Delete, Ctrl+Z, (the requested check finishes), Ctrl+Y, (check), Ctrl+Z",
+        "windows": "same",
+        "macos": "Cmd+A, fn+Delete, Cmd+Z, (check), Cmd+Shift+Z, (check), Cmd+Z"
+      },
+      "when": "10 cycles, keys only (one click at the start; the Backplane trip's click back each cycle), each key once KiCad's check after the latest edit has reported; select all after every check covers the whole board or sheet",
+      "works": "edits (created, deleted): delete (0, N), undo (N, 0), redo (0, N), undo (N, 0)",
+      "nothing": "the redo makes no edit (bp.13 and bp.13.1 7038d2231b: the redo list unusable after the check until a click on the canvas)",
+      "gating": true,
+      "cycles": 10
+    },
+    {
+      "id": "redo_after_backplane",
+      "keys": {
+        "linux": "a click in Backplane's chat, a click back on the canvas, then as redo_after_check",
+        "windows": "same",
+        "macos": "same"
+      },
+      "works": "as redo_after_check",
+      "gating": true,
+      "cycles": 10,
+      "when": "10 cycles, keys only (one click at the start; the Backplane trip's click back each cycle), each key once KiCad's check after the latest edit has reported; select all after every check covers the whole board or sheet"
+    },
+    {
+      "id": "fresh_select_all",
+      "keys": {
+        "linux": "Ctrl+A",
+        "windows": "Ctrl+A",
+        "macos": "Cmd+A"
+      },
+      "when": "a freshly opened editor, no click on it at all, once a requested check has reported",
+      "works": "KiCad's selection holds more than one item",
+      "gating": true
+    },
+    {
+      "id": "fresh_copy",
+      "keys": {
+        "linux": "Ctrl+C",
+        "windows": "Ctrl+C",
+        "macos": "Cmd+C"
+      },
+      "when": "right after fresh_select_all, still no click",
+      "works": "the system clipboard holds KiCad's items (S-expression text)",
+      "gating": true
+    },
+    {
+      "id": "props_typing",
+      "keys": {
+        "linux": "typing in the Properties panel's Value field of R1",
+        "windows": "same",
+        "macos": "same"
+      },
+      "when": "A and B typed while a check runs (ET_PROGRESS, no ET_CHECKS_DONE yet), C after it reported, Enter",
+      "works": "the saved board's R1 has Value ABC: the caret stayed in the field and every keystroke landed there",
+      "gating": true
+    }
+  ],
+  "extra_rows": {
+    "about": "not gating; each says what dialog or edit followed and whether KiCad's frame survived (lane M's macOS ids; other platforms may add them)",
+    "ids": [
+      "extra_print",
+      "extra_preferences",
+      "extra_open",
+      "extra_search_panel",
+      "extra_zoom_in",
+      "extra_zoom_out",
+      "extra_close_window",
+      "extra_quit",
+      "extra_redo_at_once"
+    ]
+  }
+}

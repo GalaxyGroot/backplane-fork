@@ -1,0 +1,478 @@
+//! Running the router: a freshly
+//! filed header is routed on the world as it is then, the changes are committed together, and the outs are performed. What a step of the log asks of the mailroom (a turn's end,
+//! an ask) is noted as the world folds it and answered by `after_steps`. No message text or address is logged here.
+use super::{file::Router, route::{Ctx, Facts, RouteOut, Step, Th}, store, Body};
+use crate::bots::{rpc::{now_s, Bots}, world::{StepEnd, World}};
+use serde_json::json;
+use std::sync::{Arc, Weak};
+
+/// Ephemeral.is: a mail run's thread or a back office
+fn ephemeral(thread: &str) -> bool { thread.starts_with("run") || thread.starts_with("mailcoord-") }
+
+/// Test only: what the mailroom has in flight (`Bots::job`, `Bots::idle`), so a test waits for its reactions and never for wall time
+#[cfg(test)] #[derive(Default)] pub(crate) struct Quiet { pub(crate) busy: Arc<std::sync::atomic::AtomicUsize>, pub(crate) after: std::sync::atomic::AtomicUsize }
+#[cfg(test)] struct Busy(Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(test)] impl Busy { fn new(n: &Arc<std::sync::atomic::AtomicUsize>) -> Busy { n.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Busy(n.clone()) } }
+#[cfg(test)] impl Drop for Busy { fn drop(&mut self) { self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); } }
+
+/// The router the lane installs: every filed header is routed once, after its commit
+pub struct MailRouter(pub Weak<Bots>);
+impl Router for MailRouter {
+    fn routed(&self, body: &Body) {
+        if crate::copy::on() { return } // a hub on a copy of a log starts no run
+        let (Some(b), Ok(_)) = (self.0.upgrade(), tokio::runtime::Handle::try_current()) else { return };
+        let body = body.clone(); let me = b.clone(); me.job(async move { b.route_body(body).await });
+    }
+    /// Mail.failure: only the kind of failure is said, never which conversation
+    fn failed(&self, body: &Body, why: store::StoreError) {
+        if crate::copy::on() { return }
+        let (Some(b), Ok(_)) = (self.0.upgrade(), tokio::runtime::Handle::try_current()) else { return };
+        let body = body.clone(); let me = b.clone(); me.job(async move { let outs = b.decide(&[], |c| c.mail_failure(&body, &why.to_string())).await; b.perform(outs).await });
+    }
+}
+
+/// Minimal snapshot extracted from `World` so `facts_from` can gather model/store/DiskMap data without holding `bots.world`.
+pub(crate) struct FactsInput {
+    uber_bot: String,
+    th: String,
+    bot_threads: Vec<String>,
+    live_run_threads: Vec<String>,
+    bot_names: std::collections::HashMap<String, String>,
+    open_ask_threads: std::collections::HashSet<String>,
+    settings: crate::ckpt::DiskMap,
+}
+impl FactsInput {
+    pub(crate) fn from_world(w: &World) -> Self {
+        let ub = w.uber_bot();
+        let th = w.bots.get(&ub).map(|b| b.thread.clone()).unwrap_or_default();
+        let mut bot_threads = Vec::new();
+        let mut bot_names = std::collections::HashMap::new();
+        for b in w.bots.values().filter(|b| !b.deleted) {
+            bot_names.insert(b.id.clone(), b.name.clone());
+            if !b.thread.is_empty() { bot_threads.push(b.thread.clone()); }
+        }
+        let live_run_threads: Vec<String> = w.mail.live_runs()
+            .filter(|r| !r.thread.is_empty())
+            .map(|r| r.thread.clone())
+            .collect();
+        let open_ask_threads = w.asks.values().filter(|a| a.2).map(|a| a.0.clone()).collect();
+        Self { uber_bot: ub, th, bot_threads, live_run_threads, bot_names, open_ask_threads, settings: w.settings.clone() }
+    }
+}
+
+/// A completed turn can still be waiting for a reporting thread_launch child.
+/// A peer's last turn can arrive after its room has already closed.
+fn report_status(st: &crate::state::State, id: &str) -> String {
+    if st.swarm_of.contains_key(id) { return "swarm".into() }
+    let status = crate::state::visible::status(st, id);
+    if status == "done" && !crate::state::fam::turnend::helpers_ready(st, id) { return "monitoring".into() }
+    status.into()
+}
+
+/// The threads `id` answers to: those that delegated it as a task, its launcher, its parent in the tree. One known to be deleted hears nothing, so it is left out,
+/// and so is a finished task's thread once the person took `id` out from under it (a bot's delegation never puts it there).
+fn report_parents(st: &crate::state::State, id: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let above = st.pebble.thread_parent(id).unwrap_or("");
+    let tasks = st.pebble.task_parents_of(id).into_iter().flatten()
+        .filter(|(k, p)| p.as_str() == above || st.pebble.is_bot_thread(p) || st.tasks.get(*k).is_some_and(|t| !t.2))
+        .map(|(_, p)| p.as_str());
+    for p in tasks.chain([st.pebble.launch_parent(id), above]) {
+        if p.is_empty() || p == id || st.threads.get(p).is_some_and(|t| t.deleted) || out.iter().any(|x| x == p) { continue }
+        out.push(p.to_string());
+    }
+    out
+}
+
+impl Bots {
+    /// The facts a step reads from the hub model: needed/active threads, project roots, the coordinator's recent messages, and of the threads in `report` their last reply and error.
+    /// Runs completely outside `bots.world` and materializes only bot, live-run, report, extra, and running/failed threads under `model.read()` (avoiding O(all_threads) String clones).
+    pub(crate) async fn facts_from(&self, input: FactsInput, report: &[String], now: u64) -> Facts {
+        self.facts_from_extra(input, report, &[], now).await
+    }
+    pub(crate) async fn facts_from_extra(&self, input: FactsInput, report: &[String], extra: &[String], now: u64) -> Facts {
+        let th = input.th;
+        let viewed = self.hub.viewed_threads(now);
+        let mut keys: Vec<String> = vec!["notify.needs".into(), "notify.settled".into()];
+        keys.extend(input.bot_threads.iter().map(|t| format!("alert.{t}")));
+        if !th.is_empty() { keys.push(format!("effort.{th}")); for p in ["claude", "codex"] { keys.push(format!("account.thread.{th}.{p}")) } }
+        for t in report {
+            if viewed.contains(t) && !crate::net::far::is(t) {
+                keys.push(format!("autosettle.output.{t}"));
+                keys.push(format!("autosettle.read.{t}"));
+            }
+        }
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let set: std::collections::HashMap<String, String> = self.hub.settings_batch(&[], &key_refs).await.into_iter().collect();
+        let (threads, roots, th_snap, report_snaps, live_report, mut running_or_failed) = {
+            let m = self.hub.model().await;
+            let cap = input.bot_threads.len() + input.live_run_threads.len() + report.len() + extra.len() + 16;
+            let mut threads = std::collections::HashMap::with_capacity(cap);
+            let mut running_or_failed: Vec<(String, String, String)> = Vec::new();
+            for id in input.bot_threads.iter()
+                .chain(input.live_run_threads.iter())
+                .chain(report.iter())
+                .chain(extra.iter())
+            {
+                if !id.is_empty() && !threads.contains_key(id) {
+                    if let Some(t) = m.threads.get(id) {
+                        threads.insert(id.clone(), Th {
+                            title: t.title.clone(), project: t.project.clone(), provider: t.provider.clone(),
+                            model: t.model.clone(), worktree: t.worktree.clone(), turn: t.turn.clone(),
+                            last_entry: t.last_entry.clone(), activity: t.activity,
+                        });
+                    }
+                }
+            }
+            for (k, t) in &m.threads {
+                if t.turn == "running" || t.turn == "failed" {
+                    running_or_failed.push((k.clone(), t.turn.clone(), t.title.clone()));
+                    if !threads.contains_key(k) {
+                        threads.insert(k.clone(), Th {
+                            title: t.title.clone(), project: t.project.clone(), provider: t.provider.clone(),
+                            model: t.model.clone(), worktree: t.worktree.clone(), turn: t.turn.clone(),
+                            last_entry: t.last_entry.clone(), activity: t.activity,
+                        });
+                    }
+                }
+            }
+            let roots = m.projects.iter().map(|(k, p)| (k.clone(), p.root.clone())).collect();
+            let th_snap = (!th.is_empty()).then(|| m.thread_ents_snap(&th, 0));
+            let mut report_snaps = Vec::with_capacity(report.len());
+            let mut live_report = std::collections::HashSet::new();
+            for t in report {
+                report_snaps.push((t.clone(), m.thread_ents_snap(t, 0)));
+                if m.threads.get(t).is_some_and(|x| !x.deleted) { live_report.insert(t.clone()); }
+            }
+            (threads, roots, th_snap, report_snaps, live_report, running_or_failed)
+        };
+        let thread_titles: std::collections::HashMap<String, String> = threads.iter().map(|(k, t)| (k.clone(), t.title.clone())).collect();
+        let names = super::file::Names { bots: input.bot_names, threads: thread_titles };
+        running_or_failed.sort_by(|a, b| b.0.cmp(&a.0));
+        let board_by_bot = super::route::board_by_bot_from_settings(&input.settings);
+        let triage_audit = (!input.uber_bot.is_empty()).then(|| {
+            let audit = super::route::triage_audit_from_settings(&input.settings, &input.uber_bot);
+            (input.uber_bot, audit)
+        });
+        let recent = match th_snap {
+            Some(snap) => {
+                let picks = snap.resolve().page_picks(0, 32);
+                crate::model::Model::hydrate_page(&self.hub.store, picks).map(|p| p.rows.into_iter().filter(|r| r.kind == "msg" && r.thread == th).map(|r| r.text).collect()).unwrap_or_default()
+            }
+            None => vec![],
+        };
+        let mut last = std::collections::HashMap::new();
+        let mut last_output = std::collections::HashMap::new();
+        let mut status = std::collections::HashMap::new();
+        let mut parents = std::collections::HashMap::new();
+        let mut need_local_state: Vec<String> = vec![];
+        for (t, snap) in report_snaps {
+            let picks = snap.resolve().page_picks(0, 32);
+            let rows = crate::model::Model::hydrate_page(&self.hub.store, picks).map(|p| p.rows).unwrap_or_default();
+            // a thread's page also lists what others hold from it (`t:<thread>:…`: its parent's transcript of the result), so only its own rows are its reply
+            let reply_row = rows.iter().find(|r| r.kind == "msg" && r.role == "assistant" && r.thread == t);
+            let reply = reply_row.map(|r| r.text.clone()).unwrap_or_default();
+            let reply_id = set.get(&format!("autosettle.output.{t}")).filter(|s| !s.is_empty()).cloned()
+                .or_else(|| reply_row.map(|r| r.id.clone()).filter(|s| !s.is_empty()))
+                .unwrap_or_default();
+            if !reply_id.is_empty() { last_output.insert(t.clone(), reply_id); }
+            let error = rows.iter().find(|r| r.kind != "msg" && r.role == "error").map(|r| r.text.clone()).unwrap_or_default();
+            last.insert(t.clone(), (reply, error));
+            if crate::net::far::is(&t) {
+                if let Some((st, ps)) = self.hub.mirrors().with_thread(&t, |st| (report_status(st, &t), report_parents(st, &t))) {
+                    status.insert(t.clone(), st);
+                    parents.insert(t.clone(), ps);
+                }
+            } else if let Some((st, ps)) = crate::statehost::with_state_of(&self.hub, |st| (report_status(st, &t), report_parents(st, &t))) {
+                status.insert(t.clone(), st);
+                parents.insert(t.clone(), ps);
+            } else if live_report.contains(&t) {
+                need_local_state.push(t);
+            }
+        }
+        if !need_local_state.is_empty() {
+            let n = self.hub.store.len();
+            if n <= 4096 {
+                if let Ok(lines) = self.hub.store.range(0, n) {
+                    let mut st = crate::state::State::new();
+                    st.lean = true;
+                    for l in lines { st.apply_line(&l); }
+                    for t in need_local_state {
+                        status.insert(t.clone(), report_status(&st, &t));
+                        parents.insert(t.clone(), report_parents(&st, &t));
+                    }
+                }
+            } else {
+                let mut exact_keys: Vec<String> = Vec::with_capacity(need_local_state.len() * 5);
+                for t in &need_local_state {
+                    exact_keys.push(format!("auth.wait.{t}"));
+                    exact_keys.push(format!("provider.resume.{t}"));
+                    exact_keys.push(format!("bg.{t}"));
+                    exact_keys.push(format!("watch.{t}"));
+                    exact_keys.push(format!("order.wait.{t}"));
+                }
+                let exact_refs: Vec<&str> = exact_keys.iter().map(String::as_str).collect();
+                let batch = self.hub.settings_batch(&[], &exact_refs).await;
+                for t in need_local_state {
+                    let has_val = |k: &str| batch.get(k).is_some_and(|s| !s.is_empty());
+                    let bg_active = |k: &str| batch.get(k).is_some_and(|s| crate::agents::bg::lines(s).iter().any(|l| !crate::agents::bg::ended(l)));
+                    let st = if input.open_ask_threads.contains(&t) || has_val(&format!("auth.wait.{t}")) {
+                        "needs"
+                    } else if has_val(&format!("provider.resume.{t}")) {
+                        "limit"
+                    } else if bg_active(&format!("bg.{t}"))
+                        || bg_active(&format!("watch.{t}"))
+                        || has_val(&format!("order.wait.{t}"))
+                    {
+                        "monitoring"
+                    } else {
+                        "done"
+                    };
+                    status.insert(t, st.into());
+                }
+            }
+        }
+        Facts { names, threads, roots, recent, set, last, status, parents, viewed, last_output, running_or_failed: Some(running_or_failed), board_by_bot: Some(board_by_bot), triage_audit, triage_queues: None }
+    }
+    /// Decide on the world as it is, commit the step, let the world go
+    pub(crate) async fn decide(self: &Arc<Self>, report: &[String], f: impl FnOnce(&mut Ctx) -> Step) -> Vec<RouteOut> { self.decide_with(report, |c| ((), f(c))).await.1 }
+    pub(crate) async fn decide_extra(self: &Arc<Self>, report: &[String], extra: &[String], f: impl FnOnce(&mut Ctx) -> Step) -> Vec<RouteOut> { self.decide_acc_at_extra(report, extra, true, now_s(), |c| ((), f(c))).await.1 }
+    pub(crate) async fn decide_at(self: &Arc<Self>, report: &[String], now: u64, f: impl FnOnce(&mut Ctx) -> Step) -> Vec<RouteOut> { self.decide_acc_at_extra(report, &[], true, now, |c| ((), f(c))).await.1 }
+    /// the same, for a decision that also answers its caller (a tool)
+    pub(crate) async fn decide_with<T>(self: &Arc<Self>, report: &[String], f: impl FnOnce(&mut Ctx) -> (T, Step)) -> (T, Vec<RouteOut>) { self.decide_acc(report, true, f).await }
+    pub(crate) async fn decide_with_extra<T>(self: &Arc<Self>, report: &[String], extra: &[String], f: impl FnOnce(&mut Ctx) -> (T, Step)) -> (T, Vec<RouteOut>) { self.decide_acc_at_extra(report, extra, true, now_s(), f).await }
+    /// `accounts`: Accounts.created binds what the step creates; a step's own after-work (Run.after) comes past it in , and a back office it makes has only its explicit binding
+    async fn decide_acc<T>(self: &Arc<Self>, report: &[String], accounts: bool, f: impl FnOnce(&mut Ctx) -> (T, Step)) -> (T, Vec<RouteOut>) {
+        self.decide_acc_at_extra(report, &[], accounts, now_s(), f).await
+    }
+    async fn decide_acc_at_extra<T>(self: &Arc<Self>, report: &[String], extra: &[String], accounts: bool, now: u64, f: impl FnOnce(&mut Ctx) -> (T, Step)) -> (T, Vec<RouteOut>) {
+        self.decide_acc_at_extra_with(report, extra, accounts, now, None, f).await
+    }
+    async fn decide_acc_at_extra_with<T>(self: &Arc<Self>, report: &[String], extra: &[String], accounts: bool, now: u64, triage_queues: Option<Vec<(String, String)>>, f: impl FnOnce(&mut Ctx) -> (T, Step)) -> (T, Vec<RouteOut>) {
+        let _tx = self.tx_lock().await;
+        let input = { let w = self.world_read().await; FactsInput::from_world(&w) };
+        let mut facts = self.facts_from_extra(input, report, extra, now).await;
+        facts.triage_queues = triage_queues;
+        let (t, mut st, deferred_briefs) = {
+            let w = self.world_read().await;
+            let seq = self.hub.store.len() as u64;
+            let mut ctx = Ctx::new_deferred(&w, &facts, now, seq);
+            let (t, st) = f(&mut ctx);
+            (t, st, ctx.take_deferred_briefs())
+        };
+        let cs = if accounts { self.accounts_created(st.cs).await } else { st.cs }; // Accounts.created: a run's thread starts on the default account
+        if !cs.is_empty() && self.hub.commit_many(&cs).await.is_err() { eprintln!("mail: routing could not be committed"); return (t, vec![]) }
+        drop(_tx);
+        // Render deferred `run_brief`s (BM25 over memories + preferences + formatting) completely OFF `bots.world` and `tx_lock`.
+        if !deferred_briefs.is_empty() {
+            let mut by_th: std::collections::HashMap<String, String> = deferred_briefs
+                .into_iter()
+                .map(|b| {
+                    let head = b.render();
+                    (b.thread, head)
+                })
+                .collect();
+            for o in &mut st.outs {
+                if let RouteOut::RunStart { thread, head, .. } = o {
+                    if let Some(rendered) = by_th.remove(thread) {
+                        *head = rendered;
+                    }
+                }
+            }
+        }
+        (t, st.outs)
+    }
+    /// The minute tick: an owner's queue with nothing live or held starts its next input (one the run cap kept waiting, Ctx::run_capped).
+    /// Pre-checks `triage.queue.*` via a cheap `DiskMap` Arc clone outside `bots.world`, skipping `decide()` / `facts_from()` completely when idle.
+    pub async fn queues_due(self: &Arc<Self>) {
+        if crate::copy::on() { return }
+        let (ub, settings) = {
+            let w = self.world_read().await;
+            let ub = w.uber_bot();
+            if ub.is_empty() || !w.triage_owner(&ub) { return }
+            (ub, w.settings.clone())
+        };
+        let queue_entries = settings.entries_with_prefix("triage.queue.");
+        let has_ready = queue_entries.iter().any(|(k, raw)| {
+            if raw.len() <= 2 { return false }
+            let Ok(parts) = serde_json::from_str::<Vec<String>>(&k[13..]) else { return false };
+            let Ok([bot, conv]) = <[String; 2]>::try_from(parts) else { return false };
+            if bot != ub { return false }
+            let non_empty = serde_json::from_str::<serde_json::Value>(raw).ok().and_then(|v| v.as_array().map(|a| !a.is_empty())).unwrap_or(false);
+            if !non_empty { return false }
+            settings.get(&Ctx::hold_key(&bot, &conv)).map_or(true, |v| v.is_empty())
+        });
+        if !has_ready { return }
+        let outs = self.decide_acc_at_extra_with(&[], &[], true, now_s(), Some(queue_entries), |c| {
+            let mut st = Step::none();
+            for (bot, conv) in c.queues() { st.outs.push(RouteOut::RunNext { bot, conv }) }
+            ((), st)
+        }).await.1;
+        self.perform(outs).await
+    }
+    /// Mail.route for a header just filed
+    pub async fn route_body(self: &Arc<Self>, body: Body) {
+        let report: Vec<String> = super::done::triage_end_thread_of_hdr(&body.mail)
+            .or_else(|| {
+                (body.mail.kind == "launch").then(|| super::done::done_report_of(&body).map(|(th, _)| th)).flatten()
+            })
+            .into_iter().collect();
+        let extra: Vec<String> = body.mail.from.strip_prefix("thread:").map(str::to_string).into_iter().collect();
+        let outs = self.decide_extra(&report, &extra, |c| c.route(&body)).await; self.perform(outs).await;
+        self.done_tick().await; // what needs the person goes now, with facts of its own for every card that goes with it
+        self.arm_done_timer().await;
+    }
+    /// Run.queue.start for RunNext
+    pub async fn run_next(self: &Arc<Self>, bot: String, conv: String) { let outs = self.decide(&[], |c| c.queue_start(&bot, &conv)).await; self.perform(outs).await }
+    pub(crate) fn perform(self: &Arc<Self>, outs: Vec<RouteOut>) -> crate::api::Fut<'_, ()> { Box::pin(async move {
+        for o in outs {
+            match o {
+                RouteOut::RunStart { thread, conv, head } => { let me = self.clone(); self.job(async move { me.run_start(thread, conv, head).await }); }
+                RouteOut::RunNext { bot, conv } => { let me = self.clone(); self.job(async move { me.run_next(bot, conv).await }); }
+                RouteOut::OwnerMail => self.owner_kick(),
+                RouteOut::Deliver { thread, msg, text, origin, system } => { if let Err(e) = self.inbox_deliver_role(system, &thread, &msg, &text, Some(origin)).await { eprintln!("mail: delivery to a run failed: {e}") } }
+                RouteOut::Note { thread, id, text } => { if let Err(e) = self.inbox_note(&thread, &id, &text).await { eprintln!("mail: a note could not ride: {e}") } }
+                RouteOut::Ride { thread, id, text } => { if let Err(e) = self.inbox_ride(&thread, &id, &text).await { eprintln!("mail: a note could not ride: {e}") } }
+                RouteOut::File { o, addr, text, msg, want, after, conv } => { let tx = self.tx_lock().await; if let Err(e) = self.file_in_tx(&tx, now_s(), &o, &addr, &text, &msg, &want, after, &conv).await { eprintln!("bots: could not file a mail: {e}") } }
+            }
+        }
+    }) }
+    /// What the log's new lines ask of the mailroom (Run.after, Run.fallback): a run's end, a managed thread's ask, another bot's report, a lane cut off
+    pub async fn after_steps(self: &Arc<Self>) {
+        let (steps, on) = self.take_steps().await;
+        if crate::copy::on() || steps.is_empty() { return }
+        let mut report: Vec<String> = steps.iter().filter_map(|s| match s { StepEnd::Turn { thread, .. } | StepEnd::Fallback { thread, .. } => Some(thread.clone()), _ => None }).collect();
+        if on && steps.iter().any(|s| matches!(s, StepEnd::Turn { thread, .. } if thread.starts_with("mailcoord-"))) {
+            let w = self.world_read().await;
+            let ub = w.uber_bot();
+            if !ub.is_empty() {
+                if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(&w.setting(&super::done::batch_key(&ub), "[]")) {
+                    for i in arr {
+                        if let Some(th) = i["thread"].as_str().filter(|t| !t.is_empty()) {
+                            let s = th.to_string();
+                            if !report.contains(&s) { report.push(s); }
+                        }
+                    }
+                }
+            }
+        }
+        let ended: Vec<String> = steps.iter().filter_map(|s| match s { StepEnd::Turn { thread, state, .. } if (state == "completed" || state == "failed") && ephemeral(thread) => Some(thread.clone()), _ => None }).collect();
+        let answers: Vec<(String, String, usize)> = steps.iter().filter_map(|s| match s { StepEnd::RoomReply { thread, room, line } => Some((thread.clone(), room.clone(), *line)), _ => None }).collect();
+        let (_, outs) = self.decide_acc(&report, false, |c| {
+            let mut st = Step::none();
+            for s in steps { match s {
+                StepEnd::Turn { thread, state, run } => {
+                    // the line the turn leaves on its project (bots/projindex.rs): `last_state` only, decided here under the step's lock from what the step read
+                    if let Some(ev) = crate::bots::projindex::noted(c.w, c.f, &thread, &state, c.now) { st.cs.push(ev) }
+                    if on && (state == "completed" || state == "failed") {
+                        if let Some(r) = &run { let e = c.run_ended(r, &state); st = st.cat(e) }
+                        let b = c.triage_bot_end(&thread, &state); st = st.cat(b);
+                        let t = c.triage_thread_end(&thread, &state); st = st.cat(t);
+                    }
+                    let l = c.private_lost(&thread, &state); st = st.cat(l);
+                }
+                StepEnd::Ask { id, thread, tool, detail } => { if on && tool != "settings_proposal" { let a = c.triage_ask(&id, &thread, &tool, &detail); st = st.cat(a) } }
+                StepEnd::Fallback { thread, run } => { if let Some(r) = &run { let turn = c.th(&thread).turn; let e = c.run_ended(r, &turn); st = st.cat(e) } }
+                StepEnd::RoomReply { .. } => {}
+            } }
+            ((), st)
+        }).await;
+        self.perform(outs).await;
+        self.arm_done_timer().await;
+        // Room.answer: the person asked in a room and the bot answered only in its own chat, where they do not look: its reply is posted in the room as the bot's own room_post
+        let answers = if answers.is_empty() || self.hub.setting("room.answer").await.map_or(false, |v| v == "off") { vec![] } else { answers }; // the setting `room.answer` = off leaves replies where the bot wrote them
+        for (thread, room, line) in answers {
+            let text = self.hub.store.get(line - 1).ok().and_then(|l| serde_json::from_str::<serde_json::Value>(&l).ok()).and_then(|e| e["text"].as_str().map(str::to_string)).unwrap_or_default();
+            if text.trim().is_empty() { continue }
+            let (ok, r) = self.tool_call(&thread, "room_post", &json!({"room": room, "text": text})).await;
+            if !ok { eprintln!("bots: a room answer could not be posted: {r}") }
+        }
+        // a mail run or back office that ended keeps no agent process: one is left per run otherwise, and an uberbot's routines start several an hour. A later delivery resumes it by its session.
+        let idle_ended: Vec<String> = if ended.is_empty() {
+            Vec::new()
+        } else {
+            let m = self.hub.model().await;
+            ended.into_iter().filter(|th| m.threads.get(th).map_or(true, |t| t.turn != "running")).collect()
+        };
+        for th in idle_ended { self.inbox.retire(&th).await }
+    }
+    /// Follows the log for `after_steps`. The start's fold owes nothing: what it folded is dropped first.
+    pub fn start_after(self: &Arc<Self>) {
+        if crate::copy::on() { return }
+        let (me, mut rx) = (Arc::downgrade(self), self.hub.subscribe());
+        tokio::spawn(async move { loop {
+            match rx.recv().await { Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {} Err(_) => return }
+            while matches!(rx.try_recv(), Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))) {}
+            let Some(b) = me.upgrade() else { return };
+            #[cfg(test)] let n = b.hub.store.len();
+            b.after_steps().await;
+            #[cfg(test)] b.quiet.after.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+        } });
+    }
+    /// A mailroom job in the background (a routed header, a run's start, the queue's next, the outbox walk). The same `tokio::spawn` outside tests; in a test it is counted, so `idle` knows when it is done.
+    pub(crate) fn job(self: &Arc<Self>, f: impl std::future::Future<Output = ()> + Send + 'static) {
+        #[cfg(test)] { let g = Busy::new(&self.quiet.busy); tokio::spawn(async move { let _g = g; f.await }); }
+        #[cfg(not(test))] { tokio::spawn(f); }
+    }
+    /// Test only: every reaction the mailroom owes is done. The follower has answered the log up to its current end (`after_steps`, with what it performed) and no counted job
+    /// (`job`) is in flight, twice in a row 30 ms apart. Bounded at 180 s: a stuck reaction fails the test instead of hanging it.
+    #[cfg(test)] pub(crate) async fn idle(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let quiet = || self.quiet.busy.load(SeqCst) == 0 && self.quiet.after.load(SeqCst) >= self.hub.store.len();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(180); let mut calm = 0;
+        while std::time::Instant::now() < end {
+            calm = if quiet() { calm + 1 } else { 0 }; if calm >= 2 { return }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        panic!("the mailroom never settled: {} job(s) in flight, followed to line {} of {}", self.quiet.busy.load(SeqCst), self.quiet.after.load(SeqCst), self.hub.store.len())
+    }
+    /// Run.recover, at a start: `cut` are the threads the restart interrupted. A run among them is told as cut off; a bound run whose end no step answered (a crash between the turn's end and
+    /// its answer: answering again changes nothing once answered) is answered now; with the carry on a queue with nothing live goes on (Run.queue.recover).
+    pub async fn run_recover(self: &Arc<Self>, cut: &[String]) {
+        if crate::copy::on() || crate::guard::safe() { return }
+        let runs: Vec<_> = { let w = self.world_read().await; let on = w.setting("mail.on", "off") == "on" || !w.uber_bot().is_empty(); if !on { return } w.mail.runs.values().cloned().collect() };
+        let carry = self.hub.setting("restart.continue").await.map_or(true, |v| v != "off");
+        let report: Vec<String> = cut.to_vec();
+        let extra: Vec<String> = runs.iter().map(|r| r.thread.clone()).collect();
+        let outs = self.decide_extra(&report, &extra, |c| {
+            let mut st = Step::none();
+            for r in &runs {
+                let turn = c.th(&r.thread).turn;
+                if cut.contains(&r.thread) { if !c.w.private_is(&r.thread) && c.runs_on(&r.bot) { let s = c.run_recover(&crate::bots::mail::mailbox::Run { live: true, ..r.clone() }, carry); st = st.cat(s) } let l = c.private_lost(&r.thread, "interrupted"); st = st.cat(l) }
+                else if !r.live && c.triage_owner(&r.bot) && c.triage_bound(r) && (turn == "completed" || turn == "failed") && !c.disposition_current(r).is_empty() { let s = c.run_ended(&crate::bots::mail::mailbox::Run { live: true, ..r.clone() }, &turn); st = st.cat(s) }
+            }
+            if carry { for (bot, conv) in c.queues() { st.outs.push(RouteOut::RunNext { bot, conv }) } }
+            st
+        }).await;
+        self.perform(outs).await
+    }
+    /// RunJob.read: the bound input's exact body, else the conversation's last 20 (newest first); then Run.start
+    async fn run_start(self: &Arc<Self>, th: String, conv: String, head: String) {
+        let bound = self.world_read().await.setting(&format!("run.bound.{th}"), "");
+        let home = self.hub.cfg.home.clone(); let (c2, b2) = (conv.clone(), bound.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            let p = store::path(&home, &c2); if !p.exists() { return Err(format!("missing {}", p.display())) }
+            let bs = store::read(&p);
+            if b2.is_empty() { Ok(bs.into_iter().rev().take(20).collect::<Vec<_>>()) } else { bs.into_iter().find(|b| b.mail.id == b2).map(|b| vec![b]).ok_or_else(|| "triggering mail body unavailable".to_string()) }
+        }).await.unwrap_or_else(|_| Err("read failed".into()));
+        let now = now_s();
+        match read {
+            Err(e) => { let id = crate::agents::lines::hub_id("run-read", now, self.hub.store.len() as u64);
+                let _ = self.hub.commit_many(&[json!({"$":"ActivityLogged","thread":th,"act":id,"tone":"error","kind":"mail","summary":format!("triggering mail body unavailable: {e}"),"at":now}),
+                    json!({"$":"TurnChanged","thread":th,"state":"failed","at":now}), json!({"$":"ThreadSettled","id":th,"manual":false,"at":now})]).await; }
+            Ok(bs) => self.run_ready(th, head, bs).await,
+        }
+    }
+    /// Run.start.on (Run.ready): the first turn of a live run still waiting for its brief
+    async fn run_ready(self: &Arc<Self>, th: String, head: String, bs: Vec<Body>) {
+        let (ready, now, seq) = { let w = self.world_read().await; (w.mail.run_of(&th).map_or(false, |r| r.live) && w.setting(&format!("run.pending.{th}"), "") == "on", now_s(), self.hub.store.len() as u64) };
+        if !ready { return }
+        // Run.pending.text: what reached the run while it waited for its brief, newest first
+        let pending: String = self.hub.page(&th, 0, 32).await.map(|p| p.rows.iter().filter(|r| r.kind == "msg" && r.thread == th).map(|r| format!("{}\n", super::route::take_chars(&r.text, 2000))).collect()).unwrap_or_default();
+        let bodies: String = bs.iter().map(|b| format!("\n[mail {} from {}]\n{}", b.mail.id, b.mail.from, super::route::take_chars(&b.text, 4000))).collect();
+        let text = format!("{head}{}\n<mail_history newest-first>\n{}\n</mail_history>", super::route::take_chars(&pending, 2000), super::route::take_chars(&bodies, 8000));
+        if self.hub.commit(&json!({"$":"SettingSet","key":format!("run.pending.{th}"),"value":"","at":now})).await.is_err() { return }
+        let msg = crate::agents::lines::hub_id("brief", now, seq);
+        if let Err(e) = self.inbox_deliver_raw(&th, &msg, &text, None).await { eprintln!("mail: a run could not be started: {e}") }
+    }
+}

@@ -1,0 +1,748 @@
+//! D11 and D12 (docs/ALWAYS-ON.md section 8): every state the hub has a thread in, and where the sidebar puts it.
+use super::*;
+use crate::present::merged::{merged_projects, RegMachine, RegProject, RegThread};
+use serde_json::json;
+
+const NOW: u64 = 10_000_000;
+fn st(evs: &[Value]) -> State { let mut s = State::new(); s.lean = true; for e in evs { assert!(s.apply(e), "{e}"); } s }
+fn pc(id: &str, title: &str, root: &str, at: u64) -> Value { json!({"$":"ProjectCreated","id":id,"title":title,"root":root,"at":at}) }
+fn tc(id: &str, p: &str, at: u64) -> Value { json!({"$":"ThreadCreated","id":id,"project":p,"title":format!("T {id}"),"env":"local","branch":"","worktree":"","provider":"claude","model":"","at":at}) }
+fn turn(id: &str, state: &str, at: u64) -> Value { json!({"$":"TurnChanged","thread":id,"state":state,"at":at}) }
+fn set(k: &str, v: &str, at: u64) -> Value { json!({"$":"SettingSet","key":k,"value":v,"at":at}) }
+fn ask(id: &str, th: &str, kind: &str) -> Value { json!({"$":"AskOpened","id":id,"thread":th,"kind":kind,"tool":"Bash","detail":"rm x","options":""}) }
+/// one project with one thread, then `evs`
+fn one(evs: &[Value]) -> State { let mut v = vec![pc("p1", "Proj", "/nowhere/proj", NOW - 100), tc("t1", "p1", NOW - 90)]; v.extend(evs.iter().cloned()); st(&v) }
+
+// ---- the status words ------------------------------------------------------------------------------------------------------
+
+// ---- D11: visible or hidden ------------------------------------------------------------------------------------------------
+#[test] fn a_thread_that_needs_the_person_is_never_hidden() {
+    // settled, archived, snoozed, a mail run's thread: an open ask still shows
+    let base = [ask("q1", "t1", "question")];
+    let mut cases = vec![
+        one(&[json!({"$":"ThreadSettled","id":"t1","manual":true,"at":NOW-30}), base[0].clone()]),
+        one(&[json!({"$":"ThreadArchived","id":"t1","archived":true,"at":NOW-30}), base[0].clone()]),
+        one(&[json!({"$":"ThreadSnoozed","id":"t1","until":NOW+9999,"at":NOW-30}), base[0].clone()]),
+        one(&[set("sidebar.looked.t1", &NOW.to_string(), NOW), base[0].clone()]),
+    ];
+    cases.push(one(&[json!({"$":"PendingChanged","thread":"t1","count":2,"at":NOW-40}), json!({"$":"ThreadArchived","id":"t1","archived":true,"at":NOW-30})]));
+    for (i, s) in cases.iter().enumerate() { assert!(visible(s, "t1"), "case {i}"); assert_eq!(status(s, "t1"), "needs", "case {i}"); }
+    // and it is in Needs you, archived or not
+    for s in &cases { let rows = merged_projects(s, &[], &|_| false, &|_| String::new(), "desk", &[]); let v = build(s, &rows, &Value::Null, &ctx(&HashSet::new())); assert_eq!(census(&v).get("needs"), Some(&1), "{v}"); }
+}
+#[test] fn an_abnormal_stop_shows_until_the_person_looks_at_it_or_settles_it() {
+    for (w, evs) in [("failed", vec![turn("t1", "failed", NOW - 50)]), ("interrupted", vec![turn("t1", "interrupted", NOW - 50)]),
+                     ("cut", vec![turn("t1", "interrupted", NOW - 50), set("sidebar.cut.t1", "1", NOW - 50)])] {
+        let s = one(&evs); assert_eq!(status(&s, "t1"), w); assert!(visible(&s, "t1"), "{w} shows");
+        // the person opens it: the look mark (written once), and it is hidden
+        let ev = look(&s, "t1", NOW); assert_eq!(ev.len(), 1, "{w}");
+        let mut e2 = evs.clone(); e2.extend(ev.clone()); let looked = one(&e2);
+        assert!(!visible(&looked, "t1"), "{w}: looked at"); assert!(look(&looked, "t1", NOW + 5).is_empty(), "{w}: marked once");
+        // something new after the look (a second failure, a restart's cut) shows it again
+        let mut e3 = e2.clone(); e3.push(turn("t1", "failed", NOW + 50)); assert!(visible(&one(&e3), "t1"), "{w}: moved again");
+        // settled by hand
+        let mut e4 = evs.clone(); e4.push(json!({"$":"ThreadSettled","id":"t1","manual":true,"at":NOW-20})); assert!(!visible(&one(&e4), "t1"), "{w}: settled");
+    }
+    assert!(look(&one(&[turn("t1", "completed", NOW - 50)]), "t1", NOW).is_empty(), "a finished thread needs no look mark");
+    assert!(look(&one(&[turn("t1", "running", NOW - 50)]), "t1", NOW).is_empty());
+}
+
+// ---- D12: the sections ------------------------------------------------------------------------------------------------------
+fn ctx(open: &HashSet<String>) -> Ctx<'_> { Ctx { hub: "h", now: NOW, query: "", open, selected: "" } }
+fn ids(v: &Value) -> Vec<String> { v.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect() }
+fn titles(s: &Value) -> Vec<String> { s["rows"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap_or("").to_string()).collect() }
+fn sec<'a>(v: &'a Value, id: &str) -> &'a Value { v.as_array().unwrap().iter().find(|s| s["id"] == id).unwrap_or(&Value::Null) }
+const DAY: u64 = 86400;
+/// live (a running thread, old project), recent (activity yesterday), grouped (8 days), quiet (30 days), a failure elsewhere
+fn world() -> State {
+    st(&[pc("pa", "Alive", "/w/acme/alive", NOW - 90 * DAY), tc("ta", "pa", NOW - 90 * DAY), turn("ta", "running", NOW - 60),
+         pc("pr", "Recent", "/w/acme/recent", NOW - 2 * DAY), tc("tr", "pr", NOW - DAY), turn("tr", "completed", NOW - DAY),
+         pc("pg", "Grouped", "/w/acme/grouped", NOW - 9 * DAY), tc("tg", "pg", NOW - 8 * DAY), turn("tg", "completed", NOW - 8 * DAY),
+         pc("pq", "Quiet one", "/w/other/quiet", NOW - 40 * DAY), tc("tq", "pq", NOW - 30 * DAY), turn("tq", "completed", NOW - 30 * DAY),
+         pc("pf", "Failing", "/w/other/failing", NOW - 50 * DAY), tc("tf", "pf", NOW - 20 * DAY), turn("tf", "failed", NOW - 20 * DAY),
+         ask("q1", "ta", "approval"), set(GROUPS, "on", NOW - 90 * DAY)])
+}
+#[test] fn the_sections_come_in_their_order_and_each_project_lands_once() {
+    let s = world(); let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+    let bub = json!({"id":"h|bub","name":"Bub","uber":true});
+    let open = HashSet::new(); let v = build(&s, &rows, &bub, &ctx(&open));
+    assert_eq!(ids(&v), ["bub", "needs", "recent", "active", "group:folder:/w/acme", "quiet"]);
+    // Needs you: the approval, then the failure (twenty days old, never looked at)
+    assert_eq!(titles(sec(&v, "needs")), ["T ta", "T tf"]);
+    assert_eq!(sec(&v, "needs")["rows"][0]["want"], "approval"); assert_eq!(sec(&v, "needs")["rows"][1]["want"], "failed");
+    // Recent: a project with a visible thread (Alive runs, Failing's failure shows) or activity within three days; on the bench by name
+    assert_eq!(titles(sec(&v, "active")), ["Alive", "Failing", "Recent"], "{v}");
+    let alive = &sec(&v, "active")["rows"][0]; assert_eq!(alive["running"], 1); assert_eq!(alive["needsCount"], 1);
+    assert!(alive["threads"].as_array().unwrap().is_empty(), "its thread is in Needs you, not repeated under it");
+    // a group folds by default with its count, and Quiet too
+    let g = sec(&v, "group:folder:/w/acme"); assert_eq!((g["open"].as_bool(), g["count"].as_u64(), g["rows"].as_array().unwrap().len()), (Some(false), Some(1), 0));
+    assert_eq!(g["title"], "acme"); assert_eq!(sec(&v, "quiet")["count"], 1);
+    // opened, they list their projects
+    let open: HashSet<String> = ["sec:group:folder:/w/acme".to_string(), "sec:quiet".to_string()].into(); let v = build(&s, &rows, &bub, &ctx(&open));
+    assert_eq!(titles(sec(&v, "group:folder:/w/acme")), ["Grouped"]); assert_eq!(titles(sec(&v, "quiet")), ["Quiet one"]);
+}
+
+// ---- the project page and Ctrl+K --------------------------------------------------------------------------------------------
+
+#[test] fn only_the_persons_own_stops_need_them_and_backend_chatter_never_shows() {
+    let bot = json!({"$":"BotSet","id":"b1","name":"Mail","thread":"tb","look":1,"at":5});
+    let evs = vec![pc("p1", "P", "/n/p", 1),
+        tc("tb", "p1", 2), turn("tb", "failed", NOW - 50),                                                       // a bot's chat
+        tc("tk", "p1", 3), json!({"$":"TaskDelegated","task":"k","parent":"tl","child":"tk","depth":1,"at":NOW-60}), turn("tk", "interrupted", NOW - 40), // a delegated child
+        tc("tl", "p1", 4), turn("tl", "failed", NOW - 30),                                                      // the person's own (the child's parent)
+        tc("tn", "p1", 5), set("launch.tn", "Ltl", NOW - 70), turn("tn", "failed", NOW - 20),                 // a lead launched it for the person
+        tc("tm", "p1", 6), set("launch.tm", "Ltb", NOW - 70), turn("tm", "failed", NOW - 20),                 // a bot launched it
+        tc("tr", "p1", 7), json!({"$":"RunSet","thread":"tr","bot":"b1","conv":"","mail":"","at":NOW-70}), turn("tr", "failed", NOW - 20)]; // a routine's or mail run
+    let mut s = State::new(); s.lean = true; for e in &evs { s.apply(e); } s.apply(&bot);
+    for id in ["tb", "tk", "tm", "tr"] { assert!(!own(&s, id), "{id}"); assert!(!visible(&s, id), "{id} is backend chatter"); }
+    // the uberbot is a bot, but what it launches is the person's (ThreadLaunched sets launch.<t>)
+    let mut u = State::new(); u.lean = true; for e in &evs { u.apply(e); } u.apply(&bot);
+    u.apply(&json!({"$":"UberSet","bot":"b1","uid":"u","at":6})); u.apply(&json!({"$":"ThreadLaunched","id":"tm","by":"tb","report":true,"at":7}));
+    assert!(own(&u, "tm") && visible(&u, "tm"), "launched by the uberbot: the person's");
+    for id in ["tl", "tn"] { assert!(own(&s, id), "{id}"); assert!(visible(&s, id), "{id}"); }
+    let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+    assert_eq!(titles(sec(&build(&s, &rows, &Value::Null, &ctx(&HashSet::new())), "needs")), ["T tn", "T tl"]);
+    assert!(look(&s, "tb", NOW).is_empty(), "no look mark for a thread that never shows");
+    // the bot's chat asking the person is in Needs you all the same
+    s.apply(&ask("q", "tb", "question")); let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+    assert!(titles(sec(&build(&s, &rows, &Value::Null, &ctx(&HashSet::new())), "needs")).contains(&"T tb".to_string()));
+}
+
+// ---- finished threads: counted on the project's row, and the one on show listed under it -----------------------------------
+
+// ---- #1186: "Only threads that need attention" (on by default) or every thread --------------------------------------------------
+
+#[test] fn mailroom_runs_and_historical_bub_launch_threads_are_hidden_everywhere() {
+    // Historical run* ("Bub: Launch: ...") and mailcoord-* threads in events.jsonl, with or without RunSet, plus mirrored and registry rows
+    let mk_tc = |id: &str, proj: &str, title: &str, at: u64| json!({"$":"ThreadCreated","id":id,"project":proj,"title":title,"env":"local","branch":"","worktree":"","provider":"claude","model":"","at":at});
+    let s = st(&[
+        pc("p1", "Backplane", "/n/bp", 1),
+        mk_tc("t1", "p1", "User thread", NOW - 500),
+        mk_tc("runner", "p1", "Test runner", NOW - 400), // normal id starting with "run" + letter: must NOT be hidden
+        // Historical mailroom run with project="p1" and RunSet, currently running + has an open ask
+        mk_tc("run1794092771-1", "p1", "Bub: Launch: Fix bug", NOW - 10),
+        json!({"$":"RunSet","thread":"run1794092771-1","bot":"b1","conv":"c1","mail":"m1","at":NOW - 10}),
+        turn("run1794092771-1", "running", NOW - 10),
+        ask("a1", "run1794092771-1", "question"),
+        // Historical mailroom run with project="p1" and NO RunSet (e.g. older log)
+        mk_tc("run1794092771-2", "p1", "Bub: Launch: Old report", NOW - 5),
+        // Private coordination lane (with project="" and with project="p1")
+        mk_tc("mailcoord-b1-turn1", "p1", "Bub: private coordination", NOW - 4),
+        mk_tc("mailcoord-b1-turn2", "", "Bub: private coordination", NOW - 3),
+        ask("a2", "mailcoord-b1-turn2", "question"),
+        // Show-all-threads mode ("Only threads that need attention" = off)
+        set(ATTENTION, "off", NOW - 1),
+    ]);
+    let far_st = st(&[
+        pc("L~p1", "Backplane", "/f/bp", 1),
+        mk_tc("L~t2", "L~p1", "Remote user thread", NOW - 300),
+        mk_tc("L~run1794092771-9", "L~p1", "Bub: Launch: Remote run", NOW - 2),
+        mk_tc("L~mailcoord-b1-turn9", "L~p1", "Bub: private coordination", NOW - 1),
+    ]);
+    let reg = vec![RegProject {
+        key: "desk/p1".into(), name: "Backplane".into(), origin: String::new(),
+        machines: vec![RegMachine { machine: "offbox".into(), id: "p9".into(), folder: "/o/bp".into(), seen: NOW - 600 }],
+        threads: vec![
+            RegThread { machine: "offbox".into(), id: "offbox~t3".into(), title: "Offline user thread".into(), status: "idle".into(), activity: NOW - 600, pinned: false },
+            RegThread { machine: "offbox".into(), id: "offbox~run1794092771-7".into(), title: "Bub: Launch: Offline run".into(), status: "running".into(), activity: NOW - 1, pinned: false },
+        ],
+    }];
+    let origin = |id: &str| if id == "L~p1" { "desk/p1".to_string() } else { String::new() };
+    let far = vec![("laptop".to_string(), &far_st)];
+    let rows = merged_projects(&s, &far, &|_| false, &origin, "desk", &reg);
+    let bp = rows.iter().find(|p| p.key == "desk/p1").unwrap();
+    let thread_ids: Vec<&str> = bp.threads.iter().map(|t| t.id.as_ref()).collect();
+    assert!(thread_ids.contains(&"t1") && thread_ids.contains(&"runner"), "normal threads kept: {thread_ids:?}");
+    assert!(!thread_ids.iter().any(|id| id.contains("run1794") || id.contains("mailcoord-")), "no mailroom runs in merged project: {thread_ids:?}");
+    assert_eq!(bp.last_activity, NOW - 300, "mailroom runs must not bump project last_activity");
+
+    // Sidebar (with attention_only=off AND Needs you)
+    let side = build(&s, &rows, &Value::Null, &ctx(&HashSet::new()));
+    let side_str = side.to_string();
+    assert!(!side_str.contains("Bub: Launch:") && !side_str.contains("mailcoord-"), "no mailroom runs in sidebar or Needs you: {side_str}");
+    assert!(side_str.contains("User thread") && side_str.contains("Test runner"));
+
+    // Project page (Running, Needs you, Recent, Done)
+    let pg = page(&s, &rows, &bp.key, &ctx(&HashSet::new()), true);
+    let pg_str = pg.to_string();
+    assert!(!pg_str.contains("Bub: Launch:") && !pg_str.contains("mailcoord-"), "no mailroom runs on project page: {pg_str}");
+    assert!(pg_str.contains("User thread") && pg_str.contains("Test runner"));
+
+    // Ctrl+K command palette
+    let jmp = jump(&s, &rows, &ctx(&HashSet::new()));
+    let jmp_str = jmp.to_string();
+    assert!(!jmp_str.contains("Bub: Launch:") && !jmp_str.contains("mailcoord-"), "no mailroom runs in Ctrl+K: {jmp_str}");
+    assert!(jmp_str.contains("User thread") && jmp_str.contains("Test runner"));
+}
+
+// ---- the machine switcher ----------------------------------------------------------------------------------------------------------
+/// A machine picked in the switcher shows its projects and its threads alone, in every section; "@here" this machine's.
+#[test] fn a_machine_picked_shows_its_own_work_in_every_section() {
+    let here = st(&[pc("p1", "Shared", "/w/shared", NOW - DAY), tc("t1", "p1", NOW - 60), turn("t1", "running", NOW - 60), ask("q1", "t1", "approval"),
+        pc("p2", "Only here", "/w/only", NOW - DAY), tc("t2", "p2", NOW - 50), turn("t2", "completed", NOW - 50)]);
+    let far_st = st(&[pc("L~p1", "Shared", "/w/shared", NOW - DAY), tc("L~t9", "L~p1", NOW - 40), turn("L~t9", "running", NOW - 40),
+        pc("L~p5", "Only there", "/w/there", NOW - DAY), tc("L~t5", "L~p5", NOW - 30), turn("L~t5", "completed", NOW - 30)]);
+    let far = vec![("alex-cloud-hub".to_string(), &far_st)];
+    let origin = |id: &str| if id == "L~p1" { "desk/p1".to_string() } else { String::new() };
+    let rows = merged_projects(&here, &far, &|_| false, &origin, "desk", &[]);
+    let open: HashSet<String> = ["sec:recent", "sec:all", "sec:quiet"].iter().map(|s| s.to_string()).collect();
+    let show = |pick: &str| build_picked(&here, &rows, &Value::Null, &ctx(&open), pick);
+    let has = |v: &Value, ids: &[&str]| -> Vec<bool> { let s = v.to_string(); ids.iter().map(|i| s.contains(&format!("|{i}\"")) || s.contains(&format!("\"id\":\"{i}\""))).collect() };
+    let ids = ["t1", "t2", "L~t9", "L~t5"];
+    let (h, f) = (show("@here"), show("alex-cloud-hub"));
+    assert_eq!(has(&h, &ids), [true, true, false, false], "{h}"); assert_eq!(has(&f, &ids), [false, false, true, true], "{f}");
+    let titles = |v: &Value| v.as_array().unwrap().iter().filter(|s| s["kind"] == "projects").flat_map(|s| s["rows"].as_array().unwrap()).map(|r| r["title"].as_str().unwrap().to_string()).collect::<HashSet<_>>();
+    assert_eq!(titles(&h), HashSet::from(["Shared".to_string(), "Only here".into()])); assert_eq!(titles(&f), HashSet::from(["Shared".to_string(), "Only there".into()]));
+    let marks = |v: &Value| v.as_array().unwrap().iter().filter(|s| s["kind"] == "projects").flat_map(|s| s["rows"].as_array().unwrap()).filter(|r| r["mark"].is_object() && r["title"] == "Only there").count();
+    assert_eq!(marks(&f), 0, "one machine picked: its rows do not repeat it");
+    let all = build(&here, &rows, &Value::Null, &ctx(&open));
+    for r in all.as_array().unwrap().iter().filter(|s| s["kind"] == "projects").flat_map(|s| s["rows"].as_array().unwrap()) {
+        let quiet = r["threads"].as_array().map_or(true, Vec::is_empty);
+        assert_eq!(r["mark"]["name"].as_str(), (r["title"] == "Only there" && quiet).then_some("alex-cloud-hub"), "a project on one other machine alone says which, once: {r}");
+    }
+    for v in [&h, &f] { for s in v.as_array().unwrap().iter().filter(|s| s["kind"] == "threads") { assert!(s["count"].as_u64() >= Some(s["rows"].as_array().map_or(0, Vec::len) as u64), "a count no smaller than its rows: {s}") } }
+    assert!(!f.to_string().contains("\"q1\""), "this machine's asks are not that one's");
+}
+
+// ---- the bench: Recent holds the projects the person was in last, the rest fold into All projects ----------------------------------
+
+// ---- status labels and snoozing (the person, 2026-11-23) ----------------------------------------------------------------------------------
+
+#[test] fn task_folders_crud_filing_attention_and_stale_guards() {
+    let mut s = st(&[
+        pc("p1", "Alpha", "/nowhere/alpha", NOW - 500),
+        pc("p2", "Beta", "/nowhere/beta", NOW - 500),
+        tc("t1", "p1", NOW - 400),
+        tc("t2", "p1", NOW - 300),
+        json!({"$":"ThreadSettled","id":"t2","manual":true,"at":NOW - 250}),
+        tc("t3", "p1", NOW - 200),
+        json!({"$":"ThreadPinned","id":"t3","pinned":true,"at":NOW - 190}),
+        tc("t4", "p2", NOW - 100),
+    ]);
+    let (key1, key2) = {
+        let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        (rows.iter().find(|p| p.name == "Alpha").unwrap().key.to_string(), rows.iter().find(|p| p.name == "Beta").unwrap().key.to_string())
+    };
+    let do_act = |s: &State, action: &str, value: &str| {
+        let rows = merged_projects(s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        act(s, &rows, action, value, &json!({}), NOW)
+    };
+    // 1. Create folder (blank title -> "New folder"), plus a named folder with >40 chars truncated
+    let a0 = do_act(&s, "folder-new", &format!("{key1}\u{1f}   ")).unwrap();
+    for (k, v) in &a0.sets { s.apply(&set(k, v, NOW)); }
+    let f_list = folders_of(&s, &key1);
+    assert_eq!(f_list.len(), 1);
+    assert_eq!(f_list[0].title, "New folder");
+    let fid1 = f_list[0].id.clone();
+
+    let long = "A".repeat(60);
+    let a1 = do_act(&s, "folder-new", &format!("{key1}\u{1f}  {long}  ")).unwrap();
+    for (k, v) in &a1.sets { s.apply(&set(k, v, NOW)); }
+    let f_list = folders_of(&s, &key1);
+    assert_eq!(f_list.len(), 2);
+    assert_eq!(f_list[1].title.chars().count(), 40);
+    let fid2 = f_list[1].id.clone();
+    assert_ne!(fid1, fid2, "same-second folder creations get unique ids");
+
+    // 2. Rename folder (blank = no-op; valid trims & caps)
+    let noop = do_act(&s, "folder-rename", &format!("{fid1}\u{1f}   ")).unwrap();
+    assert!(noop.sets.is_empty(), "blank rename is a no-op");
+    let ren = do_act(&s, "folder-rename", &format!("{fid1}\u{1f}  Bring-up  ")).unwrap();
+    for (k, v) in &ren.sets { s.apply(&set(k, v, NOW)); }
+    assert_eq!(folder_get(&s, &fid1).unwrap().title, "Bring-up");
+
+    // 3. File active t1 and settled t2 into fid1; pinned t3 and cross-project t4 are refused
+    let f1 = do_act(&s, "thread-file", &format!("h|t1\u{1f}{fid1}")).unwrap();
+    for (k, v) in &f1.sets { s.apply(&set(k, v, NOW)); }
+    let f2 = do_act(&s, "thread-file", &format!("t2\u{1f}{fid1}")).unwrap();
+    for (k, v) in &f2.sets { s.apply(&set(k, v, NOW)); }
+    assert!(do_act(&s, "thread-file", &format!("t3\u{1f}{fid1}")).is_none(), "pinned thread cannot be filed");
+    assert!(do_act(&s, "thread-file", &format!("t4\u{1f}{fid1}")).is_none(), "cross-project filing is refused");
+
+    // 4. In default attention-only mode, open folder lists ALL its filed threads (active + settled/faded) and count == threads.len()
+    let none = HashSet::new();
+    {
+        let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        let v = build(&s, &rows, &Value::Null, &ctx(&none));
+        let p1 = sec(&v, "active")["rows"].as_array().unwrap().iter().find(|r| r["title"] == "Alpha").unwrap();
+        let folders = p1["folders"].as_array().expect("folders present in attention-only mode");
+        assert_eq!(folders.len(), 2);
+        assert_eq!((folders[0]["title"].as_str(), folders[0]["count"].as_u64(), folders[0]["open"].as_bool()), (Some("Bring-up"), Some(2), Some(true)));
+        let f_threads = folders[0]["threads"].as_array().unwrap();
+        assert_eq!(f_threads.len(), 2);
+        assert_eq!(f_threads[0]["id"], "h|t1");
+        assert_eq!(f_threads[0]["folder"], fid1);
+        assert_eq!(f_threads[1]["id"], "h|t2");
+        assert_eq!(f_threads[1]["faded"], true, "settled thread inside folder renders faded");
+        // thread menu has Move to folder… and Remove from folder
+        let t1_menu = f_threads[0]["menu"].as_array().unwrap();
+        assert!(t1_menu.iter().any(|m| m["id"] == "file" && m["sub"].as_array().unwrap().len() == 2));
+        assert!(t1_menu.iter().any(|m| m["id"] == "unfile" && m["action"] == "thread-file" && m["value"] == "h|t1\u{1f}"));
+        // loose threads do not duplicate filed threads, while pinned t3 stays at top
+        let loose: Vec<&str> = p1["threads"].as_array().unwrap().iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(loose, ["h|t3"]);
+    }
+
+    // 5. Collapse folder -> threads empty, count stays 2; selecting t2 inside collapsed folder keeps open: false (chevron-right) and exposes only the selected row
+    let fold = do_act(&s, "folder-fold", &fid1).unwrap();
+    for (k, v) in &fold.sets { s.apply(&set(k, v, NOW)); }
+    {
+        let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        let v_col = build(&s, &rows, &Value::Null, &ctx(&none));
+        let f0_col = &sec(&v_col, "active")["rows"].as_array().unwrap().iter().find(|r| r["title"] == "Alpha").unwrap()["folders"][0];
+        assert_eq!((f0_col["open"].as_bool(), f0_col["count"].as_u64(), f0_col["threads"].as_array().unwrap().len()), (Some(false), Some(2), 0));
+        let v_sel = build(&s, &rows, &Value::Null, &Ctx { selected: "t2", ..ctx(&none) });
+        let f0_sel = &sec(&v_sel, "active")["rows"].as_array().unwrap().iter().find(|r| r["title"] == "Alpha").unwrap()["folders"][0];
+        assert_eq!((f0_sel["open"].as_bool(), f0_sel["count"].as_u64(), f0_sel["threads"].as_array().unwrap().len()), (Some(false), Some(2), 1));
+        assert_eq!(f0_sel["threads"][0]["id"], "h|t2");
+    }
+
+    // 6. Filing into a collapsed folder auto-opens it
+    let refile = do_act(&s, "thread-file", &format!("t1\u{1f}{fid1}")).unwrap();
+    assert!(refile.sets.contains(&(format!("{FOLDER_FOLD}{fid1}"), String::new())), "drop onto collapsed folder auto-opens it");
+    for (k, v) in &refile.sets { s.apply(&set(k, v, NOW)); }
+    assert_eq!(folder_folded_at(&s, &fid1), 0);
+
+    // 7. Stale filings: mismatched project key is ignored; deleting folder clears def/name/fold/of.* and returns threads to top-level
+    s.apply(&set(&format!("{FOLDER_OF}t4"), &fid1, NOW));
+    assert_eq!(thread_folder(&s, "t4", &key2), "", "folder from another project is ignored");
+    assert_eq!(thread_folder(&s, "t1", &key1), fid1);
+
+    let del = do_act(&s, "folder-delete", &fid1).unwrap();
+    for (k, v) in &del.sets { s.apply(&set(k, v, NOW)); }
+    assert!(folder_get(&s, &fid1).is_none());
+    assert_eq!(thread_folder(&s, "t1", &key1), "");
+    assert_eq!(thread_folder(&s, "t2", &key1), "");
+    assert!(!s.threads["t1"].deleted && !s.threads["t2"].deleted, "deleting folder never deletes threads");
+
+    // 8. Prefix safety: sidebar.fold. does not swallow sidebar.folder.*, and lean_keeps / settings_sync cover folder keys
+    assert!(!"sidebar.folder.def.f1".starts_with("sidebar.fold."));
+    assert!(crate::state::fam::policy::lean_keeps("sidebar.folder.def.f1"));
+    assert!(crate::state::fam::policy::lean_keeps("sidebar.folder.name.f1"));
+    assert!(crate::state::fam::policy::lean_keeps("sidebar.folder.of.t1"));
+    assert!(crate::state::fam::policy::lean_keeps("sidebar.folder.fold.f1"));
+    assert!(crate::net::settings_sync::is_shared("sidebar.folder.def.f1"));
+    assert!(crate::net::settings_sync::is_shared("sidebar.folder.name.f1"));
+    assert!(crate::net::settings_sync::is_shared("sidebar.folder.fold.f1"));
+    assert!(!crate::net::settings_sync::is_shared("sidebar.folder.of.t1"), "per-machine thread ids do not sync");
+}
+
+// ---- a project's lifecycle: waiting on the world, age, ready to settle (2026-12-03) --------------------------------------------------------
+fn rows_of(s: &State) -> Vec<MergedProject<'_>> { merged_projects(s, &[], &|_| false, &|_| String::new(), "desk", &[]) }
+fn sets_of(s: &State, action: &str, value: &str, now: u64) -> Option<Vec<(String, String)>> { act(s, &rows_of(s), action, value, &json!({}), now).map(|a| a.sets) }
+fn view_at(s: &State, open: &HashSet<String>, now: u64) -> Value { build(s, &rows_of(s), &Value::Null, &Ctx { now, ..ctx(open) }) }
+fn apply_sets(s: &mut State, sets: &[(String, String)]) { for (k, v) in sets { assert!(s.apply(&set(k, v, NOW))); } }
+#[test] fn an_unread_result_is_listed_first_and_shows_through_the_fold() {
+    let out = |id: &str, v: &str| set(&format!("autosettle.output.{id}"), v, NOW - 50);
+    let s = st(&[pc("p1", "Proj", "/w/p", NOW - 30 * DAY), tc("t1", "p1", NOW - 5 * DAY), turn("t1", "completed", NOW - 5 * DAY), out("t1", "m1"),
+        tc("t2", "p1", NOW - 3600), turn("t2", "completed", NOW - 3600), out("t2", "m2"), set("autosettle.read.t2", "m2", NOW - 40),
+        tc("t3", "p1", NOW - 5 * DAY), turn("t3", "completed", NOW - 5 * DAY), out("t3", "m3"), set("autosettle.read.t3", "m3", NOW - 40)]);
+    let none = HashSet::new(); let v = view_at(&s, &none, NOW); let r = sec(&v, "recent");
+    assert_eq!((r["title"].as_str(), r["count"].as_u64(), r["open"].as_bool(), r["more"].as_u64(), r["summary"].as_str()), (Some("Unread"), Some(1), Some(false), Some(0), Some("")), "shut on a calm Focus: the unread ones counted and listed (five days old: kept because it was not read)");
+    assert_eq!(titles(r), ["T t1"], "Focus has room: the unread result shows through the fold");
+    assert!(r["rows"][0]["detail"].is_null() && r["rows"][0]["unread"] == true && r["rows"][0]["label"] == "Unread");
+    assert_eq!((r["headAction"]["label"].as_str(), r["headAction"]["action"].as_str()), (Some("Mark all read"), Some("recent-read-all")));
+    // Mark all read clears unread in one action
+    { let mut s2 = st(&[pc("p1", "Proj", "/w/p", NOW - 30 * DAY), tc("t1", "p1", NOW - 5 * DAY), turn("t1", "completed", NOW - 5 * DAY), out("t1", "m1"),
+        tc("t2", "p1", NOW - 3600), turn("t2", "completed", NOW - 3600), out("t2", "m2"), set("autosettle.read.t2", "m2", NOW - 40)]);
+      let sets = sets_of(&s2, "recent-read-all", r["headAction"]["value"].as_str().unwrap(), NOW).unwrap(); apply_sets(&mut s2, &sets);
+      let v2 = view_at(&s2, &none, NOW); let r2 = sec(&v2, "recent");
+      assert_eq!((r2["title"].as_str(), r2["count"].as_u64(), r2["headAction"].is_null()), (Some("Recently finished"), Some(1), true)); }
+    // When all open rows are unread, summary does not repeat "<n> unread" beside the count
+    { let s_all = st(&[pc("p1", "Proj", "/w/p", NOW - 30 * DAY), tc("t1", "p1", NOW - 3600), turn("t1", "completed", NOW - 3600), out("t1", "m1")]);
+      let open: HashSet<String> = ["sec:recent".to_string()].into(); let v_all = view_at(&s_all, &open, NOW);
+      assert_eq!((sec(&v_all, "recent")["count"].as_u64(), sec(&v_all, "recent")["summary"].as_str()), (Some(1), Some(""))); }
+    // When >8 unread results exist, count reflects all of them, open shows all, and Mark all read clears every one in a single action
+    { let mut evs = vec![pc("p1", "Proj", "/w/p", NOW - 30 * DAY)];
+      for i in 0..12u64 {
+          let id = format!("u{i}");
+          evs.push(tc(&id, "p1", NOW - 3600 - i * 60));
+          evs.push(turn(&id, "completed", NOW - 3600 - i * 60));
+          evs.push(out(&id, &format!("m{i}")));
+      }
+      let mut s12 = st(&evs);
+      let v12 = view_at(&s12, &none, NOW); let r12 = sec(&v12, "recent");
+      assert_eq!((r12["title"].as_str(), r12["count"].as_u64(), r12["rows"].as_array().unwrap().len(), r12["more"].as_u64()), (Some("Unread"), Some(12), RECENT_FOLDED, Some(12 - RECENT_FOLDED as u64)));
+      let open: HashSet<String> = ["sec:recent".to_string()].into();
+      assert_eq!(sec(&view_at(&s12, &open, NOW), "recent")["rows"].as_array().unwrap().len(), 12, "open lists all 12 without truncating at 8");
+      let sets = sets_of(&s12, "recent-read-all", r12["headAction"]["value"].as_str().unwrap(), NOW).unwrap();
+      assert_eq!(sets.len(), 12, "Mark all read clears all 12 in one press");
+      apply_sets(&mut s12, &sets);
+      assert!(sec(&view_at(&s12, &none, NOW), "recent")["headAction"].is_null()); }
+    // a full Focus (more than FOCUS_ROOM rows that ask): Unread is its head's one line, naming what is unread
+    let mut evs = vec![pc("p1", "Proj", "/w/p", NOW - 30 * DAY), tc("t1", "p1", NOW - 5 * DAY), turn("t1", "completed", NOW - 5 * DAY), out("t1", "m1")];
+    for i in 0..=FOCUS_ROOM { let id = format!("q{i}"); evs.push(tc(&id, "p1", NOW - 600)); evs.push(json!({"$":"PendingChanged","thread":id,"count":1,"at":NOW - 500})); }
+    let full = st(&evs); let v = view_at(&full, &none, NOW); let r = sec(&v, "recent");
+    assert!(sec(&v, "needs")["rows"].as_array().unwrap().len() > FOCUS_ROOM, "{:?}", ids(&v));
+    assert_eq!((titles(r).len(), r["more"].as_u64(), r["summary"].as_str()), (0, Some(0), Some("T t1")), "shut, its rows are a press away: Focus fits one screen");
+    let open: HashSet<String> = ["sec:recent".to_string()].into(); let v = view_at(&s, &open, NOW);
+    assert_eq!(titles(sec(&v, "recent")), ["T t1", "T t2"], "unread first, then the newest"); assert_eq!((sec(&v, "recent")["title"].as_str(), sec(&v, "recent")["count"].as_u64(), sec(&v, "recent")["summary"].as_str(), sec(&v, "recent")["more"].as_u64()), (Some("Recently finished"), Some(2), Some("1 unread"), Some(0))); assert!(sec(&v, "recent")["rows"][1]["unread"].is_null());
+}
+
+#[test]
+fn page_reused_matches_standalone_and_streams_ended_swarms() {
+    let mut evs = vec![
+        pc("p1", "Backplane", "/w/bp", NOW - 30 * DAY),
+        pc("p2", "Other", "/w/other", NOW - 20 * DAY),
+        set("sidebar.pin.w/bp", &NOW.to_string(), NOW),
+    ];
+    // 100 ended swarms (mix of done and stopped)
+    for i in 0..100u64 {
+        let rid = format!("sw_end_{i:03}");
+        let tid = format!("sw_end_t_{i:03}");
+        evs.push(tc(&tid, "p1", NOW - 10_000 - i * 10));
+        evs.push(json!({"$":"RoomSet","id":rid,"name":format!("Swarm {i:03}"),"kind":"swarm","project":"p1","state":if i % 2 == 0 { "done" } else { "stopped" },"members":format!("thread:{tid}"),"at":NOW - 5_000 - i * 10}));
+    }
+    // 2 live swarms (1 running, 1 settled)
+    evs.push(tc("sw_live_t1", "p1", NOW - 100));
+    evs.push(turn("sw_live_t1", "running", NOW - 50));
+    evs.push(json!({"$":"RoomSet","id":"sw_live_1","name":"Live Swarm","kind":"swarm","project":"p1","state":"active","members":"thread:sw_live_t1","at":NOW - 50}));
+    evs.push(tc("sw_live_t2", "p1", NOW - 300));
+    evs.push(turn("sw_live_t2", "completed", NOW - 250));
+    evs.push(json!({"$":"RoomSet","id":"sw_live_2","name":"Settled Swarm","kind":"swarm","project":"p1","state":"active","members":"thread:sw_live_t2","at":NOW - 250}));
+    evs.push(set("sidebar.swarm.settled.sw_live_2", &(NOW - 200).to_string(), NOW - 200));
+    // Running, needs, recent, and 50 done threads
+    evs.push(tc("t_run", "p1", NOW - 20));
+    evs.push(turn("t_run", "running", NOW - 10));
+    evs.push(tc("t_need", "p1", NOW - 30));
+    evs.push(json!({"$":"PendingChanged","thread":"t_need","count":1,"at":NOW - 25}));
+    evs.push(tc("t_idle", "p1", NOW - 40));
+    for i in 0..50u64 {
+        let tid = format!("t_done_{i:03}");
+        evs.push(tc(&tid, "p1", NOW - 1000 - i * 5));
+        evs.push(turn(&tid, "completed", NOW - 1000 - i * 5));
+    }
+    let s = st(&evs);
+    let rows = rows_of(&s);
+    let key = rows.iter().find(|r| r.here.as_deref() == Some("p1")).unwrap().key.clone();
+    let open = HashSet::new();
+    let c = Ctx { hub: "h", now: NOW, query: "", open: &open, selected: "" };
+
+    for done_open in [false, true] {
+        let standalone = page(&s, &rows, &key, &c, done_open);
+        let (_, _, _, _, reused_opt) = build_and_jump_cached_with_page(&s, &rows, &Value::Null, &c, Some(Value::Null), Some(Value::Null), None, Some((&key, done_open)));
+        let reused = reused_opt.expect("page_req should return Some(page)");
+        assert_eq!(reused, standalone, "reused page must be 100% identical to standalone page (done_open={done_open})");
+
+        let done_sec = reused["sections"].as_array().unwrap().iter().find(|x| x["id"] == "done").unwrap();
+        // 1 settled live swarm + 100 ended swarms + 50 done threads + 1 completed sw_live_t2 = 152
+        assert_eq!(done_sec["count"].as_u64(), Some(152));
+        let done_rows = done_sec["rows"].as_array().unwrap();
+        if !done_open {
+            assert!(done_rows.is_empty(), "done_open=false must emit zero rows");
+        } else {
+            assert_eq!(done_rows.len(), PAGE, "done_open=true must cap at PAGE");
+            // First row is settled live swarm, then newest ended swarms in descending `last` order
+            assert_eq!(done_rows[0]["id"], "h|sw_live_2");
+            assert_eq!(done_rows[1]["id"], "h|sw_end_000");
+            assert_eq!(done_rows[2]["id"], "h|sw_end_001");
+        }
+    }
+}
+
+#[test]
+fn swarm_rev_skip_and_pebble_sidebar_lookups_parity() {
+    let mut s = State::new();
+    s.lean = true;
+    let open = HashSet::new();
+    let render = |st: &State| -> (Value, Value) {
+        let rows = merged_projects(st, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        let c = Ctx { hub: "h", now: NOW, query: "", open: &open, selected: "" };
+        let (sec, jmp, _, _, _) = build_and_jump_cached_with_page(st, &rows, &Value::Null, &c, None, None, None, None);
+        (sec, jmp)
+    };
+    let assert_event_parity = |st: &mut State, ev: &Value, expect_sb_bump: Option<bool>, expect_jp_bump: Option<bool>, label: &str| {
+        let (sec_before, jmp_before) = render(st);
+        let (sr0, jr0) = (st.sidebar_rev, st.jump_rev);
+        assert!(st.apply(ev), "{label}: apply failed");
+        let sb_bumped = st.sidebar_rev != sr0;
+        let jp_bumped = st.jump_rev != jr0;
+        let (sec_after, jmp_after) = render(st);
+        if !sb_bumped {
+            assert_eq!(sec_before, sec_after, "{label}: sidebar_rev did not bump but sections::build changed!");
+        }
+        if !jp_bumped {
+            assert_eq!(jmp_before, jmp_after, "{label}: jump_rev did not bump but sections::jump changed!");
+        }
+        if let Some(exp) = expect_sb_bump {
+            assert_eq!(sb_bumped, exp, "{label}: unexpected sidebar_rev bump={sb_bumped}");
+        }
+        if let Some(exp) = expect_jp_bump {
+            assert_eq!(jp_bumped, exp, "{label}: unexpected jump_rev bump={jp_bumped}");
+        }
+    };
+
+    // Setup project + live swarm with 3 members
+    for e in [
+        pc("p1", "Board", "/w/acme/board", NOW - 1000),
+        tc("m1", "p1", NOW - 500),
+        tc("m2", "p1", NOW - 490),
+        tc("m3", "p1", NOW - 480),
+        json!({"$":"RoomSet","id":"rsw","name":"Swarm 1","kind":"swarm","state":"active","project":"p1","members":"thread:m1\nthread:m2\nthread:m3","at":NOW-400}),
+        turn("m1", "running", NOW - 300),
+        turn("m2", "running", NOW - 290),
+        set("summary.m1", "Working on schematic", NOW - 280),
+        set("summary.m2", "Checking BOM", NOW - 270),
+    ] {
+        assert!(s.apply(&e), "{e}");
+    }
+
+    // 1. Healthy swarm with 2 running members: m2 finishes -> both sidebar_rev and jump_rev bump (m2 is listed in Ctrl+K jump!)
+    assert_event_parity(&mut s, &turn("m2", "completed", NOW - 200), Some(true), Some(true), "healthy swarm 2->1 working");
+    // 2. m2 starts again -> both sidebar_rev and jump_rev bump
+    assert_event_parity(&mut s, &turn("m2", "running", NOW - 190), Some(true), Some(true), "healthy swarm 1->2 working");
+    // 3. MessagePosted(assistant) on shadowed / unchanged-detail live swarm member (after initial output): NEITHER sidebar_rev NOR jump_rev bumps!
+    assert!(s.apply(&json!({"$":"MessagePosted","thread":"m3","msg":"a0","role":"assistant","text":"init","at":NOW-175})));
+    assert_event_parity(&mut s, &json!({"$":"MessagePosted","thread":"m3","msg":"a1","role":"assistant","text":"background","at":NOW-170}), Some(false), Some(false), "swarm member shadowed assistant post");
+    // 4. WorkSet bg on running m2: monitoring false->true bumps sidebar_rev, NOT jump_rev (m2 is already running and swarm is already running)!
+    assert_event_parity(&mut s, &json!({"$":"WorkSet","thread":"m2","kind":"bg","rows":"b1\trunning","at":NOW-160}), Some(true), Some(false), "swarm bg 0->1 on running member");
+    // 5. WorkSet bg on running m1 while m2 already monitors: monitoring stays true -> NEITHER sidebar_rev NOR jump_rev bumps!
+    assert_event_parity(&mut s, &json!({"$":"WorkSet","thread":"m1","kind":"bg","rows":"b2\trunning","at":NOW-150}), Some(false), Some(false), "swarm bg 1->2 on running member");
+    // 6. WorkSet bg on running m1 updated to different running cmd: owns_work unchanged -> NEITHER bumps!
+    assert_event_parity(&mut s, &json!({"$":"WorkSet","thread":"m1","kind":"bg","rows":"b3\trunning","at":NOW-145}), Some(false), Some(false), "swarm bg cmd churn");
+    // 7. Clear bg on running m1 while m2 still monitors -> NEITHER bumps!
+    assert_event_parity(&mut s, &json!({"$":"WorkSet","thread":"m1","kind":"bg","rows":"","at":NOW-105}), Some(false), Some(false), "swarm bg 2->1");
+    // 8. Clear bg on running m2 -> monitoring true->false bumps sidebar_rev, NOT jump_rev (still running)!
+    assert_event_parity(&mut s, &json!({"$":"WorkSet","thread":"m2","kind":"bg","rows":"","at":NOW-104}), Some(true), Some(false), "swarm bg 1->0 while running");
+    // 9. WorkSet bg on IDLE m3 -> monitoring false->true AND m3 changes idle->monitoring in jump -> BOTH bump!
+    assert_event_parity(&mut s, &json!({"$":"WorkSet","thread":"m3","kind":"bg","rows":"b4\trunning","at":NOW-103}), Some(true), Some(true), "swarm bg on idle member");
+    // 10. Clear bg on m3 -> BOTH bump!
+    assert_event_parity(&mut s, &json!({"$":"WorkSet","thread":"m3","kind":"bg","rows":"","at":NOW-102}), Some(true), Some(true), "swarm bg clear on idle member");
+
+    // 11. PebbleIndex sparse sidebar.* + thread.tree.* incremental vs rebuild parity
+    for e in [
+        set("sidebar.pin.p1", &(NOW - 50).to_string(), NOW - 50),
+        set("sidebar.visit.p1", &(NOW - 40).to_string(), NOW - 40),
+        set("sidebar.fold.p1", &(NOW - 30).to_string(), NOW - 30),
+        set("sidebar.wait.p1", &format!("fab|{}|{}", NOW - 20, NOW + 86400), NOW - 20),
+        set("sidebar.group.of.p1", "folder:/w/acme", NOW - 15),
+        set("sidebar.swarm.settled.rsw", &(NOW - 10).to_string(), NOW - 10),
+        set("thread.tree.m1", "1", NOW - 5),
+    ] {
+        assert!(s.apply(&e), "{e}");
+    }
+    let (sec_inc, jmp_inc) = render(&s);
+    let plan_inc = crate::sidebar::plan_for_mode(&s, &crate::sidebar::Opts { hub: "h", now: NOW, selected: "", open: &open, older_open: false, query: "" }, false).ids().into_iter().map(str::to_string).collect::<Vec<_>>();
+    let mut s_reb = s.clone();
+    s_reb.rebuild_pebble_index();
+    let (sec_reb, jmp_reb) = render(&s_reb);
+    let plan_reb = crate::sidebar::plan_for_mode(&s_reb, &crate::sidebar::Opts { hub: "h", now: NOW, selected: "", open: &open, older_open: false, query: "" }, false).ids().into_iter().map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(sec_inc, sec_reb, "sections incremental vs rebuild parity");
+    assert_eq!(jmp_inc, jmp_reb, "jump incremental vs rebuild parity");
+    assert_eq!(plan_inc, plan_reb, "sidebar plan incremental vs rebuild parity");
+}
+
+#[test]
+fn attention_off_every_mode_enrich_cache_and_move_targets_parity() {
+    let mut s = State::new();
+    s.lean = true;
+    let now = NOW;
+    s.apply(&set("sidebar.attention", "off", now - 1000));
+    s.apply(&pc("p1", "Alpha", "/w/acme/alpha", now - 900));
+    s.apply(&pc("p2", "Beta", "/w/acme/beta", now - 800));
+    s.apply(&set("sidebar.pin.desk/p1", &(now - 700).to_string(), now - 700));
+    s.apply(&set("sidebar.fold.desk/p2", &(now - 600).to_string(), now - 600));
+
+    // Create PAGE + 15 active threads in p1, with 3 pinned in reverse order + 10 done threads
+    for i in 0..(PAGE as u64 + 15) {
+        let tid = format!("a{i:03}");
+        let at = now - 50 - i * 10;
+        s.apply(&tc(&tid, "p1", at));
+        s.apply(&json!({"$":"MessagePosted","thread":tid,"msg":format!("m{i}"),"role":"assistant","text":format!("Done step {i}. See PR #{i} and commit `a1b2c3d4e5f`.\nShould I proceed?"),"at":at}));
+    }
+    // Pin a065 (pinned_at=100), a060 (pinned_at=50), a070 (pinned_at=75) -> must appear first in order a060, a070, a065!
+    s.apply(&json!({"$":"ThreadPinned","id":"a065","pinned":true,"at":100}));
+    s.apply(&json!({"$":"ThreadPinned","id":"a060","pinned":true,"at":50}));
+    s.apply(&json!({"$":"ThreadPinned","id":"a070","pinned":true,"at":75}));
+
+    for i in 0..10u64 {
+        let tid = format!("d{i:03}");
+        let at = now - 5000 - i * 10;
+        s.apply(&tc(&tid, "p1", at));
+        s.apply(&turn(&tid, "completed", at));
+        s.apply(&json!({"$":"ThreadSettled","id":tid,"manual":true,"at":at}));
+    }
+
+    // Folded project p2 has 5 active + 3 done threads
+    for i in 0..5u64 {
+        let tid = format!("b{i:03}");
+        s.apply(&tc(&tid, "p2", now - 200 - i * 10));
+    }
+    for i in 0..3u64 {
+        let tid = format!("bd{i:03}");
+        s.apply(&tc(&tid, "p2", now - 3000 - i * 10));
+        s.apply(&turn(&tid, "completed", now - 3000 - i * 10));
+        s.apply(&json!({"$":"ThreadSettled","id":tid,"manual":true,"at":now - 3000 - i * 10}));
+    }
+
+    // Remote machine registry entry for p1 (tests ProjectMoveTargets parity!)
+    let reg = vec![RegProject {
+        key: "desk/p1".into(),
+        name: "Alpha".into(),
+        origin: String::new(),
+        machines: vec![RegMachine { machine: "mac-mini".into(), id: "L1~p1".into(), folder: "/w/acme/alpha".into(), seen: now - 30 }],
+        threads: vec![RegThread { machine: "mac-mini".into(), id: "L1~rt1".into(), title: "Remote 1".into(), status: "done".into(), activity: now - 40, pinned: false }],
+    }];
+    let rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &reg);
+
+    // 1. Unfolded pinned p1 + folded p2 (selected = "")
+    let open = HashSet::new();
+    let c = Ctx { hub: "h", now, query: "", open: &open, selected: "" };
+    let v1 = build(&s, &rows, &Value::Null, &c);
+    let v2 = build(&s, &rows, &Value::Null, &c);
+    assert_eq!(v1, v2, "cold vs warm EnrichCache must produce 100% identical JSON");
+
+    let p1_row = sec(&v1, "pinned")["rows"].as_array().unwrap().iter().find(|r| r["nav"] == "desk/p1").unwrap();
+    let p1_ths = p1_row["threads"].as_array().unwrap();
+    assert_eq!(p1_ths.len(), PAGE);
+    // Pinned threads must be first in ascending pinned_at order: a060 (50), a070 (75), a065 (100), then newest unpinned a000!
+    assert_eq!(p1_ths[0]["id"], "h|a060");
+    assert_eq!(p1_ths[1]["id"], "h|a070");
+    assert_eq!(p1_ths[2]["id"], "h|a065");
+    assert_eq!(p1_ths[3]["id"], "h|a000");
+    assert_eq!(p1_row["doneCount"], 11); // 10 local done + 1 remote done
+    assert_eq!(p1_row["doneOpen"], false);
+    assert!(p1_row["done"].as_array().unwrap().is_empty());
+    // Verify move_machine submenu built by ProjectMoveTargets matches exact structure (including dim/note)
+    let menu = p1_ths[0]["menu"].as_array().unwrap();
+    let mv = menu.iter().find(|m| m["id"] == "move_machine").expect("move_machine submenu present");
+    let sub = mv["sub"].as_array().unwrap();
+    assert_eq!(sub.len(), 1);
+    assert_eq!(sub[0]["id"], "machine");
+    assert_eq!(sub[0]["label"], "mac-mini");
+    assert_eq!(sub[0]["action"], "row-move-machine");
+    assert_eq!(sub[0]["value"], "h|a060\u{1f}L1");
+    assert_eq!(sub[0]["note"], "Offline — will queue until back");
+
+    // Verify folded p2 keeps its counts (`under` = 5 + 3 = 8) and emits 0 rows
+    let p2_row = sec(&v1, "active")["rows"].as_array().unwrap().iter().find(|r| r["nav"] == "desk/p2").unwrap();
+    assert_eq!(p2_row["folded"], true);
+    assert_eq!(p2_row["under"], 8);
+    assert!(p2_row["threads"].as_array().unwrap().is_empty());
+
+    // 2. Selected done thread in folded p2 unfolds p2 and promotes selected done thread into active rows!
+    let c_sel = Ctx { hub: "h", now, query: "", open: &open, selected: "bd001" };
+    let v_sel = build(&s, &rows, &Value::Null, &c_sel);
+    let p2_sel = sec(&v_sel, "active")["rows"].as_array().unwrap().iter().find(|r| r["nav"] == "desk/p2").unwrap();
+    assert_eq!(p2_sel["folded"], false);
+    assert!(p2_sel["threads"].as_array().unwrap().iter().any(|t| t["id"] == "h|bd001"));
+    assert_eq!(p2_sel["doneCount"], 2);
+
+    // 3. Opening `proj-done:desk/p1` materializes done rows
+    let open_done: HashSet<String> = ["proj-done:desk/p1".to_string()].into();
+    let c_done = Ctx { hub: "h", now, query: "", open: &open_done, selected: "" };
+    let v_done = build(&s, &rows, &Value::Null, &c_done);
+    let p1_done = sec(&v_done, "pinned")["rows"].as_array().unwrap().iter().find(|r| r["nav"] == "desk/p1").unwrap();
+    assert_eq!(p1_done["doneOpen"], true);
+    assert_eq!(p1_done["done"].as_array().unwrap().len(), 11);
+
+    // 4. EnrichCache invalidation: updating a thread's reply immediately updates `detail` and `next`!
+    s.apply(&json!({"$":"MessagePosted","thread":"a000","msg":"m_new","role":"assistant","text":"Updated answer with commit `deadbeef123`.\nNo question here.","at":now - 10}));
+    let rows2 = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &reg);
+    let v_upd = build(&s, &rows2, &Value::Null, &c);
+    let p1_upd = sec(&v_upd, "pinned")["rows"].as_array().unwrap().iter().find(|r| r["nav"] == "desk/p1").unwrap();
+    let a000_upd = p1_upd["threads"].as_array().unwrap().iter().find(|t| t["id"] == "h|a000").unwrap();
+    assert!(a000_upd["detail"].as_str().unwrap().contains("Updated answer"), "got: {}", a000_upd["detail"]);
+    assert_eq!(a000_upd["next"], "");
+    assert_eq!(a000_upd["refs"][0]["label"], "deadbee");
+}
+
+#[test]
+fn cached_merged_hydrate_and_swarm_cache_match_fresh_sections_and_jump_byte_for_byte() {
+    let now = NOW;
+    let mut s = st(&[
+        pc("p1", "Alpha", "/r/a", now - 5000),
+        pc("p2", "Beta", "/r/b", now - 4000),
+        tc("t1", "p1", now - 100),
+        tc("t2", "p1", now - 200),
+        tc("t3", "p2", now - 300),
+        json!({"$":"RoomSet","id":"r_live","name":"Live Swarm","kind":"swarm","project":"p1","state":"active","threads":["t2"],"at":now - 90}),
+        json!({"$":"RoomSet","id":"r_done_new","name":"Done Recent","kind":"swarm","project":"p2","state":"done","threads":["t3"],"at":now - 120}),
+        json!({"$":"RoomSet","id":"r_done_old","name":"Done Old","kind":"swarm","project":"p2","state":"done","threads":[],"at":now - 20 * 86400}),
+    ]);
+    let fresh_rows = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+    let cm = crate::present::merged::CachedMerged::from_merged(&fresh_rows, &s, &[]);
+    // Mutate activity so hydrate re-orders a thread and refreshes live fields
+    s.apply(&json!({"$":"MessagePosted","thread":"t3","msg":"m1","role":"user","text":"hi","at":now - 10}));
+    let fresh_after = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+    let hydrated = cm.hydrate(&s, &[]);
+    let open: HashSet<String> = HashSet::new();
+    let c = Ctx { hub: "h", now, query: "", open: &open, selected: "t1" };
+    let (sec_fresh, jump_fresh) = build_and_jump(&s, &fresh_after, &Value::Null, &c);
+    let (sec_hyd, jump_hyd) = build_and_jump(&s, &hydrated, &Value::Null, &c);
+    assert_eq!(serde_json::to_string(&sec_hyd).unwrap(), serde_json::to_string(&sec_fresh).unwrap());
+    assert_eq!(serde_json::to_string(&jump_hyd).unwrap(), serde_json::to_string(&jump_fresh).unwrap());
+    // Also verify cached-jump path (`need_all_ended = false`) produces byte-identical sections
+    let (sec_no_jump, _, _, _) = build_and_jump_cached_with_chats(&s, &hydrated, &Value::Null, &c, Some(Value::Null), Some(Value::Null), None);
+    assert_eq!(serde_json::to_string(&sec_no_jump).unwrap(), serde_json::to_string(&sec_fresh).unwrap());
+    // Also verify sidebar.cut / carry.wait on hidden runs & non-interrupted threads skip sidebar_rev with byte-identical sections & jump
+    let (sr0, jr0) = (s.sidebar_rev, s.jump_rev);
+    s.apply(&json!({"$":"SettingSet","key":"sidebar.cut.mailcoord-b1-1","value":"1","at":now - 5}));
+    s.apply(&json!({"$":"SettingSet","key":"carry.wait.mailcoord-b1-1","value":"1","at":now - 4}));
+    s.apply(&json!({"$":"SettingSet","key":"sidebar.cut.t1","value":"1","at":now - 3}));
+    s.apply(&json!({"$":"SettingSet","key":"carry.wait.t1","value":"1","at":now - 2}));
+    assert_eq!((s.sidebar_rev, s.jump_rev), (sr0, jr0));
+    let fresh_cut = merged_projects(&s, &[], &|_| false, &|_| String::new(), "desk", &[]);
+    let (sec_cut, jump_cut) = build_and_jump(&s, &fresh_cut, &Value::Null, &c);
+    assert_eq!(serde_json::to_string(&sec_cut).unwrap(), serde_json::to_string(&sec_fresh).unwrap());
+    assert_eq!(serde_json::to_string(&jump_cut).unwrap(), serde_json::to_string(&jump_fresh).unwrap());
+}
+
+#[test]
+fn jump_rev_skip_parity_turn_pending_and_room_posted() {
+    let mut s = State::new();
+    s.lean = true;
+    let open = HashSet::new();
+    let render_jump = |st: &State| -> Value {
+        let rows = merged_projects(st, &[], &|_| false, &|_| String::new(), "desk", &[]);
+        let c = Ctx { hub: "h", now: NOW, query: "", open: &open, selected: "" };
+        jump(st, &rows, &c)
+    };
+    let assert_jump_parity = |st: &mut State, ev: &Value, expect_bump: bool, label: &str| {
+        let before = render_jump(st);
+        let jr0 = st.jump_rev;
+        assert!(st.apply(ev), "{label}: apply failed");
+        let bumped = st.jump_rev != jr0;
+        let after = render_jump(st);
+        if !bumped {
+            assert_eq!(before, after, "{label}: jump_rev did not bump but sections::jump changed!");
+        }
+        assert_eq!(bumped, expect_bump, "{label}: unexpected jump_rev bump={bumped}");
+    };
+
+    for e in [
+        pc("p1", "Board", "/w/acme/board", NOW - 1000),
+        tc("t1", "p1", NOW - 500),
+        tc("t_scratch", crate::sidebar::SCRATCH, NOW - 490),
+        tc("sw_chat1", crate::sidebar::CHATS, NOW - 470),
+        tc("sw_chat2", crate::sidebar::CHATS, NOW - 460),
+        json!({"$":"RoomSet","id":"rsw","name":"ChatSwarm","kind":"swarm","state":"active","project":"p1","members":"thread:sw_chat1\nthread:sw_chat2","at":NOW - 450}),
+        turn("sw_chat1", "running", NOW - 400),
+        turn("sw_chat2", "running", NOW - 390),
+    ] {
+        assert!(s.apply(&e), "{e}");
+    }
+
+    // 1. PendingChanged 0->1 bumps jump_rev; 1->2 and 2->1 skip jump_rev with byte-identical jump!
+    assert_jump_parity(&mut s, &json!({"$":"PendingChanged","thread":"t1","count":1,"at":NOW - 300}), true, "pending 0->1");
+    assert_jump_parity(&mut s, &json!({"$":"PendingChanged","thread":"t1","count":2,"at":NOW - 299}), false, "pending 1->2");
+    assert_jump_parity(&mut s, &json!({"$":"PendingChanged","thread":"t1","count":1,"at":NOW - 298}), false, "pending 2->1");
+    assert_jump_parity(&mut s, &json!({"$":"PendingChanged","thread":"t1","count":0,"at":NOW - 297}), true, "pending 1->0");
+
+    // 2. TurnChanged on scratch non-swarm thread skips jump_rev with byte-identical jump!
+    assert_jump_parity(&mut s, &turn("t_scratch", "running", NOW - 290), false, "scratch thread running");
+    assert_jump_parity(&mut s, &turn("t_scratch", "completed", NOW - 289), false, "scratch thread completed");
+
+    // 3. TurnChanged on live swarm member excluded from JumpKind::Thread/Chat (CHATS swarm member):
+    //    sw_chat2 completes while sw_chat1 stays running -> swarm_jump_state unchanged -> skips jump_rev!
+    assert_jump_parity(&mut s, &turn("sw_chat2", "completed", NOW - 280), false, "chat swarm 2->1 working");
+    assert_jump_parity(&mut s, &turn("sw_chat2", "running", NOW - 279), false, "chat swarm 1->2 working");
+    //    sw_chat2 fails -> has_need_factor changes false->true -> MUST bump jump_rev!
+    assert_jump_parity(&mut s, &turn("sw_chat2", "failed", NOW - 278), true, "chat swarm member failed");
+
+    // 4. RoomPosted in swarm room: at <= prev_last skips jump_rev; at > prev_last bumps jump_rev!
+    assert_jump_parity(&mut s, &json!({"$":"RoomPosted","room":"rsw","id":"rp1","from":"person","text":"hi","at":NOW - 200}), true, "room post advances last");
+    assert_jump_parity(&mut s, &json!({"$":"RoomPosted","room":"rsw","id":"rp2","from":"person","text":"old","at":NOW - 250}), false, "room post older than last");
+}
+
+

@@ -1,0 +1,428 @@
+{
+ "_": "Budgets for test/kicad_embed/real_use_*.sh (docs/kicad-real-use.md). Each: measures (regex over PERF names), field, the most it may be, what. Non-strict: misses print; KEMBED_REAL_STRICT=1 fails on them. A budget with \"strict\": true was met on real hardware and fails the run on any miss (it must not regress); the others print.",
+ "strict": false,
+ "budgets": [
+  {
+   "re": "^open_cold_painted$",
+   "field": "ms",
+   "max": 2500,
+   "what": "cold Edit to PCB painted"
+  },
+  {
+   "re": "^reopen\\d$",
+   "field": "ms",
+   "max": 300,
+   "strict": true,
+   "what": "View -> Edit, KiCad warm: settled"
+  },
+  {
+   "re": "^reopen\\d$",
+   "field": "blank_frames",
+   "max": 0,
+   "strict": true,
+   "what": "reopen: frames of background"
+  },
+  {
+   "re": "^tab0[02]_",
+   "field": "ms",
+   "max": 50,
+   "what": "first switch to Schematic / 3D: click -> settled"
+  },
+  {
+   "re": "^tab0[02]_",
+   "field": "blank_frames",
+   "max": 0,
+   "what": "first switch to Schematic / 3D: frames of background"
+  },
+  {
+   "re": "^tab(0[13-9]|1\\d)_",
+   "field": "ms",
+   "max": 50,
+   "what": "later tab switch: click -> settled"
+  },
+  {
+   "re": "^tab(0[13-9]|1\\d)_",
+   "field": "blank_frames",
+   "max": 0,
+   "strict": true,
+   "what": "later tab switch: frames of background"
+  },
+  {
+   "re": "^thread(_side)?_back\\d$",
+   "field": "ms",
+   "max": 50,
+   "what": "thread back: pane settled"
+  },
+  {
+   "re": "^thread(_side)?_back\\d$",
+   "field": "blank_frames",
+   "max": 0,
+   "strict": true,
+   "what": "thread back: frames of background"
+  },
+  {
+   "re": "^(edit|full_size)_gives_kicad_keys$",
+   "field": "ok",
+   "min": 1,
+   "strict": true,
+   "what": "Edit and Full size hand KiCad the keyboard with no canvas click (KiCad's hotkeys work at once)"
+  },
+  {
+   "re": "^dialog_escape$",
+   "field": "ok",
+   "min": 1,
+   "strict": true,
+   "what": "Escape closes a KiCad dialog opened in the pane (the keyboard stays with KiCad's dialog)"
+  },
+  {
+   "re": "^popup_ctrl_(k|semicolon)_ok$",
+   "field": "ok",
+   "min": 1,
+   "strict": true,
+   "what": "a reserved chord pressed while a KiCad menu holds the keyboard closes the menu and reaches Backplane (embed-popup-keys)"
+  },
+  {
+   "re": "^switch_shows_the_asked_frame$",
+   "field": "ok",
+   "min": 1,
+   "strict": true,
+   "what": "every editor switch ends with the asked-for frame on show at the pane (not a frame made and left hidden)"
+  },
+  {
+   "re": "^ctrl_k_after_comment_ok$",
+   "field": "ok",
+   "min": 1,
+   "strict": true,
+   "what": "Ctrl+K from KiCad still opens the palette after a comment window"
+  },
+  {
+   "re": "^thread(_side)?_back\\d_away_ok$",
+   "field": "ok",
+   "min": 1,
+   "strict": true,
+   "what": "away: the other thread on show, no KiCad over the pane"
+  },
+  {
+   "re": "^thread(_side)?_back\\d_kept$",
+   "field": "ok",
+   "min": 1,
+   "strict": true,
+   "what": "back: the thread's viewer and editor as left"
+  },
+  {
+   "re": "^lost_after_",
+   "field": "lost",
+   "max": 0,
+   "what": "the editor still there after a journey"
+  },
+  {
+   "re": "^(pan_10s|zoom_10s|sch_pan_6s|sch_zoom_6s|pan_during_commits)$",
+   "field": "ms",
+   "max": 25,
+   "what": "pan/zoom p99 frame interval (60 Hz display: 16.7 plus sampling jitter)"
+  },
+  {
+   "re": "^(pan_10s|zoom_10s|sch_pan_6s|sch_zoom_6s|pan_during_commits|drag_move|route_track)$",
+   "field": "hitch50",
+   "max": 0,
+   "what": "frames > 50 ms while input runs"
+  },
+  {
+   "re": "^commit_idle\\d",
+   "field": "ms",
+   "max": 100,
+   "what": "agent commit -> repaint"
+  },
+  {
+   "re": "^xprobe\\d",
+   "field": "ms",
+   "max": 100,
+   "what": "editor.kicad.select -> settled"
+  },
+  {
+   "re": "^save_written$",
+   "field": "ms",
+   "max": 300,
+   "what": "Ctrl+S -> file written"
+  },
+  {
+   "re": "^save_clean$",
+   "field": "ms",
+   "max": 300,
+   "what": "Ctrl+S -> KiCad clean"
+  },
+  {
+   "re": "^comment_posted$",
+   "field": "ms",
+   "max": 300,
+   "what": "Comment to Backplane -> in the thread"
+  },
+  {
+   "re": "^dialogs$",
+   "field": "n",
+   "max": 0,
+   "what": "KiCad dialogs that block it during the journeys"
+  },
+  {
+   "re": "^first_click_reserved$",
+   "field": "ok",
+   "min": 1,
+   "what": "the first click into KiCad, then Ctrl+; reaches Backplane"
+  },
+  {
+   "re": "^(first_click_ctrl_semicolon|comment_window\\d)$",
+   "field": "ms",
+   "max": 100,
+   "what": "Ctrl+; in KiCad -> comment window painted"
+  },
+  {
+   "re": "^mgmt_.*_(open|close)$",
+   "field": "ms",
+   "max": 100,
+   "what": "management panel open/shut: settled"
+  },
+  {
+   "re": "^mgmt_.*_(open|close)$",
+   "field": "blank_frames",
+   "max": 0,
+   "what": "management panel: frames of background"
+  },
+  {
+   "re": "^mgmt_.*_(open|close)_resizes$",
+   "field": "resizes",
+   "max": 1,
+   "what": "management panel: KiCad's container resized once"
+  },
+  {
+   "re": "^reserved_after_escape$",
+   "field": "ok",
+   "min": 1,
+   "what": "Ctrl+; reaches Backplane again after the comment window closed with Escape"
+  },
+  {
+   "re": "^pan_during_(drc|erc|gerbers)_cli$",
+   "field": "ms",
+   "max": 25,
+   "what": "pan p99 while kicad-cli checks or exports"
+  },
+  {
+   "re": "^pan_during_(drc|erc|gerbers)_cli$",
+   "field": "hitch50",
+   "max": 0,
+   "what": "pan frames > 50 ms while kicad-cli runs"
+  },
+  {
+   "re": "^sch_xprobe\\d",
+   "field": "ms",
+   "max": 100,
+   "what": "a click on a symbol -> its footprint selected on the board"
+  },
+  {
+   "re": "^(drc_gui|plot_gui|erc_gui|annotate)_dialog_open$",
+   "field": "ms",
+   "max": 300,
+   "what": "KiCad's dialog open"
+  },
+  {
+   "re": "^(sch_move_symbol|sch_wire_draw)$",
+   "field": "hitch50",
+   "max": 0,
+   "what": "schematic edit frames > 50 ms"
+  },
+  {
+   "re": "^prewarm_modified$",
+   "field": "ok",
+   "min": 1,
+   "what": "no document modified by Edit and the pre-warm alone"
+  },
+  {
+   "re": "^kicad_mismatch$",
+   "field": "ok",
+   "min": 1,
+   "what": "the KiCad running is the runtime asked for"
+  },
+  {
+   "re": "^first_edit_pixels$",
+   "field": "ms",
+   "max": 300,
+   "what": "first Edit (KiCad warm before it) click -> settled on screen"
+  },
+  {
+   "re": "^first_edit_pixels$",
+   "field": "blank_frames",
+   "max": 0,
+   "strict": true,
+   "what": "first Edit: frames of background (the viewer's picture stays under a warm KiCad's frame until it has painted: KicadPane::handoff)"
+  },
+  {
+   "re": "^kicad_visible_before_edit$",
+   "field": "ok",
+   "min": 1,
+   "what": "no KiCad window visible before Edit"
+  },
+  {
+   "re": "^first_click_ctrl_k_ok$",
+   "field": "ok",
+   "min": 1,
+   "what": "one click into KiCad, then Ctrl+K reaches Backplane"
+  },
+  {
+   "re": "_precondition$",
+   "field": "ok",
+   "min": 1,
+   "what": "the journey starts where it says it does"
+  },
+  {
+   "re": "^plan_key_no_click$",
+   "field": "ms",
+   "max": 300,
+   "what": "the plan view's key straight after opening -> plan view drawn"
+  },
+  {
+   "re": "^plan_key_no_click$|^plan_(toggle|toolbar)\\d+_(on|off)$|^plan_menu\\d_(on|off)$",
+   "field": "blank_frames",
+   "max": 0,
+   "what": "plan view: frames of background"
+  },
+  {
+   "re": "^plan_(toggle|toolbar)\\d+_(on|off)$|^plan_menu\\d_(on|off)$",
+   "field": "ms",
+   "max": 100,
+   "what": "plan view toggle (key, toolbar, View menu) -> drawn"
+  },
+  {
+   "re": "^plan_drag_(corridor|plane)_vertex$",
+   "field": "ms",
+   "max": 16.7,
+   "what": "plan vertex drag p99 frame interval (the floorplanner's budget)"
+  },
+  {
+   "re": "^plan_drag_(corridor|plane)_vertex$",
+   "field": "hitch50",
+   "max": 0,
+   "what": "plan vertex drag: frames > 50 ms"
+  },
+  {
+   "re": "^plan_(widen|narrow|approve|reject|layer_corridor|layer_plane)$",
+   "field": "ms",
+   "max": 100,
+   "what": "plan edit -> drawn"
+  },
+  {
+   "re": "^plan_propose_to_overlay$",
+   "field": "ms",
+   "max": 100,
+   "what": "ProposePlan -> overlay changed on screen"
+  },
+  {
+   "re": "^plan_calibrated$",
+   "field": "ok",
+   "min": 1,
+   "what": "the harness put board millimetres on screen (else no vertex drags)"
+  },
+  {
+   "re": "^plan_drag_(corridor|plane)_vertex_hit$|^plan_(widen|narrow|approve|reject)_applied$",
+   "field": "ok",
+   "min": 1,
+   "what": "the plan edit took (GetPlan before/after)"
+  },
+  {
+   "re": "^plan_key_without_click_ok$",
+   "field": "ok",
+   "min": 1,
+   "what": "the plan view's key works without a click on the canvas first"
+  },
+  {
+   "re": "^plan_(toggle|toolbar)\\d+_.*_toggled$|^plan_menu\\d_.*_toggled$",
+   "field": "ok",
+   "min": 1,
+   "what": "the plan view toggled (key, toolbar, View menu)"
+  },
+  {
+   "re": "^plan_(toolbar|menu)_found$",
+   "field": "ok",
+   "min": 1,
+   "what": "the plan view's toolbar button and View menu item are there (checked while on)"
+  },
+  {
+   "re": "^(drc|erc)_embed$",
+   "field": "ms",
+   "max": 30000,
+   "what": "RunChecks -> ET_CHECKS_DONE"
+  },
+  {
+   "re": "^pan_during_drc_embed$",
+   "field": "hitch50",
+   "max": 0,
+   "what": "the board pans smoothly while DRC runs in the editor"
+  },
+  {
+   "re": "^markers_set_to_screen$",
+   "field": "ms",
+   "max": 100,
+   "what": "SetHostMarkers -> rings on screen"
+  },
+  {
+   "re": "^marker_click_event$",
+   "field": "ms",
+   "max": 300,
+   "what": "a click on a review marker -> ET_MARKER_CLICKED"
+  },
+  {
+   "re": "^marker_click_ok$|^markers_cleared$|^editor_fp_from_board_ok$|^editor_fp_back_to_board$|^gerbview_back_to_board$",
+   "field": "ok",
+   "min": 1,
+   "what": "the marker click, the clear, the footprint editor tab and back"
+  },
+  {
+   "re": "^editor_fp_ctrl_e$",
+   "field": "ms",
+   "max": 1000,
+   "what": "Ctrl+E on a footprint -> the footprint editor shown"
+  },
+  {
+   "re": "^gerbview_shown$",
+   "field": "stays",
+   "min": 1,
+   "what": "GerbView shown over the pane stays shown"
+  },
+  {
+   "re": "^semicolon_canvas$|^popup_ctrl_(k|semicolon)$",
+   "field": "ms",
+   "max": 100,
+   "what": "';' on the canvas / Backplane's chords with a KiCad menu open -> Backplane's window"
+  },
+  {
+   "re": "^semicolon_in_(search|properties)_stays$",
+   "field": "ok",
+   "min": 1,
+   "what": "';' typed in a KiCad text field stays there (no comment window)"
+  },
+  {
+   "re": "^undo_(panel_edit_applies|ctrl_z_takes_it_back|ctrl_y_redoes_it|then_panel_edit_applies|idle_ran_a_drc_in_kicad|idle_stays_on_schematic)$",
+   "field": "ok",
+   "min": 1,
+   "strict": true,
+   "what": "undo across a co-edit: the panel's edit, Ctrl+Z, Ctrl+Y, the panel's next edit of the same symbol applies"
+  },
+  {
+   "re": "^plan_corridor_click$",
+   "field": "ok",
+   "min": 1,
+   "what": "a click on a corridor of another plan layer makes its layer active"
+  },
+  {
+   "re": "^project_page_open$",
+   "field": "ms",
+   "max": 60,
+   "strict": true,
+   "what": "a project's page opening: its longest frame drawn (the README laid out whole: 135-145 ms on Hubble_DK before the list, 21-29 ms after)"
+  },
+  {
+   "re": "^project_page_frame$",
+   "field": "ms",
+   "max": 16,
+   "what": "a project's page under the pointer and scrolled: its longest frame drawn, one frame at 60 Hz (28-30 ms on Hubble_DK before the list; 19-21 ms after it with KiCad open beside, 11-12 ms without)"
+  }
+ ]
+}

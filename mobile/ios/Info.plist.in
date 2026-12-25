@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- a silent push clears a notification dealt with on another device -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+		<!-- a spoken conversation goes on when the phone is locked, and in the car -->
+		<string>audio</string>
+	</array>
+	<!-- the hub is reached over the tailnet (WireGuard), as plain ws:// -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+	<!-- pairing by QR code: the camera reads the code Settings shows -->
+	<key>NSCameraUsageDescription</key>
+	<string>@NSCameraUsageDescription@</string>
+	<!-- dictation: the composer's mic records while the person dictates -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>@NSMicrophoneUsageDescription@</string>
+	<!-- a spoken conversation: the words are made on the phone -->
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>@NSSpeechRecognitionUsageDescription@</string>
+	<!-- Save to Photos: a picture in a thread, long-pressed or from its full view -->
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>@NSPhotoLibraryAddUsageDescription@</string>
+	<!-- local hub discovery/connection on LAN or tailnet -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>@NSLocalNetworkUsageDescription@</string>
+	<!-- a picture or video handed over by another app (Open in / Share, Files): it waits in the composer of the thread that is open -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Image</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.image</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Video</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.movie</string>
+				<string>public.mpeg-4</string>
+				<string>com.apple.quicktime-movie</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<false/>
+	<!-- a pairing link: backplane://pair?url=http://host:3787/%23token=... -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.backplane.mobile</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>$(URL_SCHEME)</string>
+			</array>
+		</dict>
+	</array>
+	<!-- ProMotion: the board viewer draws at up to 120 Hz -->
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
+	<!-- where the widget extension reads the hubs (Shared/SurfaceVault.swift) -->
+	<key>BPShared</key>
+	<string>$(AppIdentifierPrefix)$(BASE_BUNDLE_ID).shared</string>
+	<key>BPCarPlay</key>
+	<string>$(BP_CARPLAY)</string>
+	<!-- the phone's scenes stay SwiftUI's own; the car's is connected only when the build is signed for it -->
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<true/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>CPTemplateApplicationSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneClassName</key>
+					<string>CPTemplateApplicationScene</string>
+					<key>UISceneConfigurationName</key>
+					<string>CarPlay</string>
+					<key>UISceneDelegateClassName</key>
+					<string>$(PRODUCT_MODULE_NAME).CarPlayScene</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+	<!-- the icon's menu: these two always, and what waits and the last project after them (Shared/HomeActions.swift) -->
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>talk</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>QuickTalk</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>mic.fill</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>new</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>QuickNew</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>square.and.pencil</string>
+		</dict>
+	</array>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+</dict>
+</plist>

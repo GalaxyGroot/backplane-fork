@@ -1,0 +1,177 @@
+# The Browser tab end to end on each desktop OS (test/browser/browser_e2e.py): a hub on a temp home, the GPUI client on the runner's desktop, a local
+# http page, a file:// page and an https page; typing, scrolling, a click that navigates, back, forward, a tab opened and closed, the view closed and
+# reopened, the client exiting 0 by itself, and no process of the run left after quit.
+#   frames: the hub's JPEG frames from backplane-browser (Chrome on the runner), the page a client without CEF shows.
+#   cef:    embedded Chromium (feature cef) with its runtime laid out as a release lays it out (scripts/cef-runtime-files.sh, scripts/cef-mac-helpers.sh); a fallback to frames fails it.
+#   cef-missing: the cef client with no runtime beside it: it must start, say why in the Browser tab and show the hub's frames.
+name: browser-e2e
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    paths:
+      - 'native/gpui/**'
+      - 'native/host/src/term/browser*/**'
+      - 'native/host/src/term/browser.rs'
+      - 'tools/browser/**'
+      - 'test/browser/**'
+      - 'scripts/cef-runtime-files.sh'
+      - 'scripts/cef-mac-helpers.sh'
+      - '.github/workflows/browser-e2e.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'native/gpui/**'
+      - 'native/host/src/term/browser*/**'
+      - 'native/host/src/term/browser.rs'
+      - 'tools/browser/**'
+      - 'test/browser/**'
+      - 'scripts/cef-runtime-files.sh'
+      - 'scripts/cef-mac-helpers.sh'
+      - '.github/workflows/browser-e2e.yml'
+# a new push to a pull request cancels its older run; a run for main is never cancelled (each main commit keeps its own result)
+concurrency:
+  group: browser-e2e-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  CARGO_PROFILE_DEV_DEBUG: 0
+  RUST_BACKTRACE: short
+permissions:
+  contents: read
+jobs:
+  e2e:
+    if: github.event.action != 'closed'
+    name: ${{ matrix.os }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        mode: [frames, cef]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            native/host
+            native/gpui
+          # The non-CEF Windows build matches ci.yml's smoke job. Keep different
+          # features and Linux images separate (rust-cache adds OS and arch).
+          shared-key: ${{ matrix.os == 'windows-latest' && matrix.mode == 'frames' && 'windows-smoke' || format('browser-e2e-{0}', matrix.mode) }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}   # only main writes (branches read main's): the repo's 10 GB cache was evicting the release's (docs/release-retro-0.16.0.md)
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.4.4 }
+      - id: bun-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-deps-${{ runner.os }}-${{ hashFiles('tools/browser/bun.lock') }}
+          restore-keys: |
+            bun-deps-${{ runner.os }}-
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+        if: runner.os == 'Linux'
+      - name: enable lld-link
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          lld=""
+          if command -v lld-link >/dev/null 2>&1; then
+            lld=$(command -v lld-link)
+          else
+            for d in "/c/Program Files/LLVM/bin" /c/Program\ Files/Microsoft\ Visual\ Studio/*/*/VC/Tools/Llvm/x64/bin; do
+              if [ -x "$d/lld-link.exe" ]; then
+                echo "$d" >> "$GITHUB_PATH"
+                lld="$d/lld-link.exe"
+                break
+              fi
+            done
+          fi
+          if [ -n "$lld" ]; then
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> "$GITHUB_ENV"
+            echo "Windows linker: lld-link ($lld)"
+          else
+            echo "Windows linker: lld-link not found; falling back to MSVC link.exe"
+          fi
+      # the cef crate builds CEF's small C++ wrapper with CMake and Ninja (as release.yml); Linux installs ninja-build in desktop (Linux) below
+      - name: ninja
+        if: matrix.mode == 'cef' && runner.os != 'Linux'
+        shell: bash
+        run: |
+          command -v ninja >/dev/null && exit 0
+          case "${{ runner.os }}" in macOS) brew install ninja;; Windows) choco install ninja -y --no-progress;; esac
+      - name: desktop (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends imagemagick libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev libfontconfig-dev libfreetype-dev libasound2-dev libwayland-dev libvulkan-dev ninja-build xvfb i3 mesa-vulkan-drivers libvulkan1 libnss3 libatk-bridge2.0-0 libgbm1 libxkbcommon-x11-0 libasound2t64 libxkbcommon0 libxtst6 x11-utils > /dev/null
+      - name: build
+        shell: bash
+        run: |
+          set -e; mkdir -p dist
+          f=; [ ${{ matrix.mode }} = cef ] && f="--features cef"
+          e=${{ runner.os == 'Windows' && '.exe' || '' }}
+          (cd native/host && cargo build --locked --bin backplane-hub) & a=$!
+          # shellcheck disable=SC2086  # $f is a flag and its value, or nothing
+          (cd native/gpui && cargo build --locked $f) & b=$!
+          (cd tools/browser && bun install --frozen-lockfile && bun build.ts "$PWD/../../dist/backplane-browser$e") & c=$!
+          wait $a; ra=$?; wait $b; rb=$?; wait $c; rc=$?
+          [ $((ra | rb | rc)) -eq 0 ] || exit 1
+          cp native/host/target/debug/backplane-hub$e native/gpui/target/debug/backplane-gpui$e dist/
+          # the cef client's runtime where an install has it: beside the client: the DLLs and paks (Windows, Linux), the framework and the helper apps (macOS)
+          if [ ${{ matrix.mode }} = cef ]; then
+            # the cef crate's distribution in its OUT_DIR, laid out beside the client as release.yml lays it out
+            B=native/gpui/target/debug/build
+            case "${{ runner.os }}" in
+              Windows) scripts/cef-runtime-files.sh "$(dirname "$(find $B -path '*cef-dll-sys*' -name libcef.dll | head -1)")" dist windows ;;
+              macOS) fw=$(find $B -path '*cef-dll-sys*' -type d -name 'Chromium Embedded Framework.framework' -prune | head -1)
+                     scripts/cef-runtime-files.sh "$(dirname "$fw")" dist macos && scripts/cef-mac-helpers.sh dist native/gpui/target/debug/backplane-cef-helper ;;
+              Linux) scripts/cef-runtime-files.sh "$(dirname "$(find $B -path '*cef-dll-sys*' -name libcef.so | head -1)")" dist linux ;;
+            esac
+          fi
+          ls -la dist; du -sh dist
+      - if: github.ref == 'refs/heads/main' && steps.bun-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ steps.bun-cache.outputs.cache-primary-key }}
+      - name: browser e2e
+        shell: bash
+        run: |
+          set -u; e=${{ runner.os == 'Windows' && '.exe' || '' }}; mkdir -p out
+          PY=python3; command -v python3 > /dev/null && python3 -c 1 2>/dev/null || PY=python
+          run() { $PY test/browser/browser_e2e.py --client dist/backplane-gpui$e --hub dist/backplane-hub$e --helper dist/backplane-browser$e --out "$PWD/out/$1" --mode "$2" "${@:3}"; }
+          if [ "${{ runner.os }}" = Linux ]; then
+            Xvfb :91 -screen 0 1440x900x24 -nolisten tcp > out/xvfb.log 2>&1 & sleep 2
+            # shellcheck disable=SC2174  # one directory is made, and it is the one the mode is for
+            mkdir -p -m 700 /tmp/bp-run; printf 'new_window none\ndefault_border none\n' > /tmp/i3.conf; XDG_RUNTIME_DIR=/tmp/bp-run DISPLAY=:91 i3 -c /tmp/i3.conf > out/i3.log 2>&1 & sleep 1
+            # shellcheck disable=SC2155,SC2012  # the image's own lavapipe manifest, one plain file name
+            export DISPLAY=:91 VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) LP_NUM_THREADS=2
+          fi
+          [ ${{ matrix.mode }} = cef ] && [ "${{ runner.os }}" != Linux ] && export BACKPLANE_CEF_NO_GPU=1   # no GPU on the runner: software compositing
+          rc=0
+          run ${{ matrix.mode }} ${{ matrix.mode }} || rc=1
+          if [ ${{ matrix.mode }} = cef ]; then
+            # the windowed Browser: Chromium's own window in the client's (test/cef/windowed_proof.py), and the agent's browser tools on that page (agent_proof.py)
+            $PY test/cef/windowed_proof.py dist/backplane-gpui$e dist/backplane-hub$e "$PWD/assets" "$PWD/out/windowed" 2>&1 | tee out/windowed.txt || rc=1
+            $PY test/cef/agent_proof.py dist/backplane-gpui$e dist/backplane-hub$e dist/backplane-browser$e "$PWD/assets" "$PWD/out/agent" 2>&1 | tee out/agent.txt || rc=1
+          fi
+          if [ ${{ matrix.mode }} = cef ] && [ "${{ runner.os }}" != Linux ]; then   # (Linux links libcef.so: no client starts without it, by design there)
+            # the fallback: the same client with its runtime taken away starts, says why and shows the hub's frames
+            mkdir -p bare; cp dist/backplane-gpui$e dist/backplane-hub$e dist/backplane-browser$e bare/
+            $PY test/browser/browser_e2e.py --client bare/backplane-gpui$e --hub bare/backplane-hub$e --helper bare/backplane-browser$e --out "$PWD/out/cef-missing" --mode fallback || rc=1
+          fi
+          exit $rc
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: browser-e2e-${{ matrix.os }}-${{ matrix.mode }}
+          path: out
+          include-hidden-files: true

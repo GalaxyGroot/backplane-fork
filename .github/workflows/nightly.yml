@@ -1,0 +1,199 @@
+name: nightly
+# A nightly build of main: release.yml's build, signing and manifest, tagged vX.Y.Z-nightly.YYYYMMDD.N and published as a prerelease of this repo, its
+# signed files named nightly-manifest.json* so 0.15.0-0.15.3's beta hubs never offer it (docs/nightly.md). Z is one past the newest vX.Y.Z tag or
+# release/X.Y.Z branch (a release being cut counts). Nothing is built when main has not moved since the last nightly; the newest 14 are kept.
+# The update check on a clean Boat (scripts/nightly-update-gate.sh) runs from the person's machine after it (scripts/bare-gate-nightly.sh, 03:30).
+on:
+  # this fork: no schedule, started by hand only
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even when main has not moved since the last nightly
+        type: boolean
+        default: false
+      platforms:
+        description: "Platforms to build: all (full nightly), linux (linux-x64 + linux-arm64, fast Cloud Hub update), or linux-x64"
+        type: choice
+        default: all
+        options:
+          - all
+          - linux
+          - linux-x64
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+      go: ${{ steps.t.outputs.go }}
+      platforms: ${{ steps.t.outputs.platforms }}
+    steps:
+      - id: t
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force && '1' || '' }}
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: |
+          set -eu
+          # the newest version taken: a vX.Y.Z tag, or a release/X.Y.Z branch (a release being cut)
+          top=$(git ls-remote --tags --heads "https://github.com/$GITHUB_REPOSITORY" | awk '{print $2}' | sed -nE 's#^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p; s#^refs/heads/release/([0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -1)
+          [ -n "$top" ] || { echo "::error::no vX.Y.Z tag"; exit 1; }
+          next="v${top%.*}.$(( ${top##*.} + 1 ))"
+          day=$(date -u +%Y%m%d)
+          list=$(gh release list -R "$GITHUB_REPOSITORY" --limit 60 --json tagName -q '.[].tagName')
+          last=$(printf '%s\n' "$list" | grep -E -- '-nightly\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
+          n=$(printf '%s\n' "$list" | grep -c -- "^$next-nightly\.$day\." || true)
+          tag="$next-nightly.$day.$((n + 1))"
+          go=true
+          if [ -n "$last" ] && [ -z "$FORCE" ]; then
+            info=$(gh release view "$last" -R "$GITHUB_REPOSITORY" --json targetCommitish,assets || true)
+            was=$(printf '%s' "$info" | jq -r '.targetCommitish // ""')
+            if [ "$was" = "$GITHUB_SHA" ]; then
+              # A fast Linux-only nightly on this commit must not suppress the scheduled full nightly (all platforms).
+              case "$PLATFORMS" in
+                linux-x64) want="backplane-$last-linux-x64-native.tar.gz" ;;
+                linux) want="backplane-$last-linux-x64-native.tar.gz backplane-$last-linux-arm64-native.tar.gz" ;;
+                *) want="backplane-$last-linux-x64-native.tar.gz backplane-$last-linux-arm64-native.tar.gz backplane-$last-darwin-arm64-native.tar.gz backplane-$last-windows-x64-native.zip" ;;
+              esac
+              have=$(printf '%s' "$info" | jq -r '.assets[].name')
+              missing=
+              for a in $want; do
+                printf '%s\n' "$have" | grep -qxF "$a" || missing="${missing:+$missing, }$a"
+              done
+              if [ -z "$missing" ]; then
+                go=false
+                echo "main is still at ${GITHUB_SHA:0:10}, the last nightly ($last) already covers $PLATFORMS: nothing to build"
+              else
+                echo "main is still at ${GITHUB_SHA:0:10}, but last nightly ($last) lacks $missing: building ($PLATFORMS)"
+              fi
+            fi
+          fi
+          { echo "tag=$tag"; echo "go=$go"; echo "platforms=$PLATFORMS"; } >> "$GITHUB_OUTPUT"
+          echo "nightly $tag of ${GITHUB_SHA:0:10} (platforms: $PLATFORMS; newest version taken: $top; last nightly: ${last:-none}; go: $go)"
+      # Before an hour of builds, not after: can this run's token push the tag it will publish under, and prune old ones? A tag ruleset on
+      # refs/tags/v* that does not exclude the nightly tags refuses both (#2224: a week of nightlies built and then failed at the push).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.t.outputs.go == 'true'
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/check-tag-ruleset.py
+          sparse-checkout-cone-mode: false
+      - name: the tag ruleset lets the nightly publish
+        if: steps.t.outputs.go == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.t.outputs.tag }}
+        run: python3 scripts/check-tag-ruleset.py --tag "$TAG"
+  # (built by release.yml, whose "no developer profiling in a release or nightly" step refuses a hub or window built with feature dev-profile:
+  # scripts/check-no-dev-profile.sh. Never add `--features dev-profile` or BACKPLANE_DEV_PROFILE here.)
+  release:
+    needs: plan
+    if: needs.plan.outputs.go == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      nightly: true
+      platforms: ${{ needs.plan.outputs.platforms }}
+    secrets: inherit
+    permissions:
+      contents: write
+      actions: read
+      attestations: read
+      # release.yml's build job requests id-token: write for Azure Trusted Signing
+      id-token: write
+  prune:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # the newest 14 stay: a hub that updated last week still finds its build listed (and the update check its "from"). Only nightly tags, never a release's.
+          # Best-effort cleanup: retry transient GitHub 5xx errors briefly and warn instead of failing an otherwise green nightly run.
+          delay=${PRUNE_RETRY_DELAY:-2}
+          max_attempts=3
+          one_line() { printf '%s' "$1" | tr '\r\n' '  ' | sed 's/  */ /g; s/^ //; s/ $//'; }
+
+          list=""
+          list_ok=0
+          for attempt in $(seq 1 "$max_attempts"); do
+            if out=$(gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft,isPrerelease -q '.[] | select((.isDraft | not) and .isPrerelease) | .tagName' 2>&1); then
+              list=$out
+              list_ok=1
+              break
+            fi
+            err=$(one_line "$out")
+            if [ "$attempt" -lt "$max_attempts" ]; then
+              echo "list releases attempt $attempt/$max_attempts failed ($err); retrying..."
+              sleep $((attempt * delay))
+            else
+              echo "::warning::failed to list releases for nightly prune after $max_attempts attempts: $err"
+            fi
+          done
+          [ "$list_ok" -eq 1 ] || exit 0
+
+          to_prune=$(printf '%s\n' "$list" | { grep -E -- '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]+\.[0-9]+$' || true; } | sort -V -r | tail -n +15)
+          pruned=0
+          failed=0
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            [[ "$t" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]+\.[0-9]+$ ]] || continue
+            for attempt in $(seq 1 "$max_attempts"); do
+              if out=$(gh release delete "$t" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>&1); then
+                echo "pruned $t"
+                pruned=$((pruned + 1))
+                break
+              fi
+              err=$(one_line "$out")
+              case "$err" in
+                *"release not found"*|*"HTTP 404"*)
+                  if tag_out=$(gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$t" 2>&1); then
+                    echo "pruned $t (release already deleted; cleaned up tag)"
+                    pruned=$((pruned + 1))
+                    break
+                  fi
+                  tag_err=$(one_line "$tag_out")
+                  case "$tag_err" in
+                    *"HTTP 404"*|*"Reference does not exist"*)
+                      echo "pruned $t (already deleted)"
+                      pruned=$((pruned + 1))
+                      break
+                      ;;
+                    *"rate limit"*)
+                      ;;
+                    *"HTTP 403"*|*"HTTP 422"*)
+                      echo "::warning::nightly release $t already deleted, but tag could not be removed: $tag_err"
+                      failed=$((failed + 1))
+                      break
+                      ;;
+                  esac
+                  err="tag cleanup failed: $tag_err"
+                  ;;
+                *"rate limit"*)
+                  ;;
+                *"HTTP 403"*|*"HTTP 422"*)
+                  echo "::warning::could not prune nightly $t (non-retryable): $err"
+                  failed=$((failed + 1))
+                  break
+                  ;;
+              esac
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                echo "prune $t attempt $attempt/$max_attempts failed ($err); retrying..."
+                sleep $((attempt * delay))
+              else
+                echo "::warning::failed to prune nightly $t after $max_attempts attempts: $err"
+                failed=$((failed + 1))
+              fi
+            done
+          done <<< "$to_prune"
+          echo "prune summary: $pruned pruned, $failed failed"

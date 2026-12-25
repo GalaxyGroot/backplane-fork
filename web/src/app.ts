@@ -1,0 +1,4220 @@
+import { pathIcon } from "./dom";
+import { openEditor } from "./editor";
+import { SandboxBadge, type SandboxAct, type SandboxPage, type SandboxThread } from "./sandbox";
+import {connectKeys,matchesKey,refreshKeys,shortcut} from "./keybinds";
+// Backplane Web UI main shell matching GPUI native-chat.png:
+// Unified top bar (breadcrumb, STATE dot+word, Pin/Settle with icons, command box, gear),
+// sidebar (This computer, ACTIVE/BOTS/ROOMS, bottom-left Connected status),
+// bottom-anchored chat timeline, tall composer + toolbar row, hub-driven right rail
+// with PR #1367 `has` reconciliation + `railGen` staleness guard, and Settings › Devices modal.
+import { AccountsPanel } from "./accounts";
+import { AddProjectDialog } from "./addproject";
+import { DEV_PROFILE, devStart } from "./dev-profile";
+import { workspacePhase } from "./workspace";
+import { SnapshotCache } from "./snapshot-cache";
+import { FocusView } from "./focus";
+import { ChatView, type EntryItem, type ReviewBar, type UnansweredNotice } from "./chat";
+import type { MessageRef } from "./user-refs";
+import { ComposerView, type Completion, type MentionItem, type PendingAttachment, type SlashCommand } from "./composer";
+import { DraftStore } from "./drafts";
+import { DESK_LOOK_BEAT_MS, DeskPresenceTracker } from "./desk-presence";
+import type { DeliveryView } from "./delivery-ladder";
+import { renderMemoryConflicts, type MemoryConflictCard } from "./memory-conflicts";
+import { renderSecondMachinePrompt, type SecondMachinePromptView } from "./second-machine";
+import { onLocaleChange, setLocale, t, trs } from "./i18n";
+import { deleteError, deleteParams, postDeleteParams } from "./message-delete";
+import { isTransientSendError, WebOutbox } from "./outbox";
+import { sendMessage as dispatchSendMessage, type SendImageAttachment, type SendVideoAttachment } from "./send-message";
+import { parseWork, WorkStrip, type Work } from "./work-strip";
+import { SubViewPane } from "./sub-view";
+import { draftWithEdit, parseQueue, queueActParams, queueEditText, QueueStrip } from "./queue-strip";
+import { signOut } from "./logout";
+import { RUN_IN_TERMINAL_EVENT, parseShareRoute } from "./md";
+import { MgmtStrip } from "./mgmt";
+import { NotifySoundPlayer } from "./notify-sound";
+import { WebNotifier, type WebNotifyTarget } from "./web-notify";
+import { OnboardOverlay, renderOnboardTour } from "./onboard";
+import { CommandPalette, type PaletteAction, type PaletteSearchResult } from "./palette";
+import { ProjectHomeView, type HomeThreadRow } from "./project-home";
+import { parseProjectHome, projectCrumbTarget, rawProjectId } from "./project-home-model";
+import { parseSwarmBoard, SwarmView } from "./swarm";
+import { isLocalNoProviderError, parseNoProvider, type NoProviderNotice } from "./provider-notice";
+import { parseRingList } from "./ring-model";
+import {
+  buildProjectRailParams,
+  frameAffectsRail,
+  projectRailNeedsEnsure,
+  RailView,
+  railLayoutEntry,
+  resolveRailTarget,
+  type RailEntry,
+} from "./rail";
+import { needAfter, needPress } from "./swarm-need";
+import { SettingsModal, type SettingsRow } from "./settings";
+import {
+  parseLocalePref,
+  parseThemePref,
+  resolveTheme,
+  type WebLocalePref,
+  type WebThemePref,
+} from "./settings-model";
+import { ThreadContextDialog } from "./thread-context";
+import { clampWebViewerWidth, resolveWebViewerFullscreen } from "./viewers/viewer-tools";
+import {
+  CHATS,
+  SidebarView,
+  clearSidebarCache,
+  loadSidebarCache,
+  moveTargets,
+  rawThreadId,
+  saveSidebarCache,
+  type BotItem,
+  type PlanModeInfo,
+  type ProjectItem,
+  type RoomItem,
+  type SectionProjectRow,
+  type SectionThreadRow,
+  type SidebarSection,
+  type SideTab,
+  type ThreadItem,
+  newChatKeyHint,
+} from "./sidebar";
+import { loadMachinePick, machineChips, menuKeys, placeUnder, saveMachinePick } from "./machine-switch";
+import { VoiceController } from "./voice";
+import { CHANGE_EVENT as STREAMER_EVENT, Masker, StreamerDom, emptyIds, idsFromHub, isStreamerOn, mergeIds, setStreamer, type Ids } from "./streamer";
+import { HubClient, HubRpcError, type DataPush, type HelloFrame, type FleetInfo, type HomeInfo, type PresenceInfo } from "./ws";
+import { swarmOfRoomLink } from "./linkroom";
+import { ViewerPopoutHost, canPopOut, runPopoutWindow } from "./viewer-popout";
+import { overflowEdges } from "./overflow-edges";
+import { parsePopoutHash, popoutTabs, type PopoutSpec } from "./viewer-popout-model";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore resolved by web/build.ts to ./viewers/viewer-pane.ts when present
+import { mountViewerPane } from "virtual:viewer-pane";
+
+export interface RailHas {
+  board?: boolean;
+  schematic?: boolean;
+  mech?: boolean;
+  gerbers?: boolean;
+}
+
+export interface ViewerHostApi {
+  hub: HubClient;
+  getThreadId: () => string;
+  closeViewer: () => void;
+  openLink?: (href: string, project?: string) => void;
+  setViewerFullscreen?: (on: boolean) => void;
+  isViewerFullscreen?: () => boolean;
+  getSplitEntry?: () => RailEntry | undefined;
+  toggleSplit?: (path?: string) => void;
+  openStudio?: (path?: string) => void;
+  getHostThread?: () => { id: string; title: string } | null;
+  onOpenThread?: (threadId: string) => void;
+  /** Main window: move this page into a window of its own (viewer-popout.ts). */
+  popOut?: (kind: string, target?: { path?: string }) => void;
+  /** Popped-out window: no ✕ in the pane header (the window's own header has Dock back). */
+  hideClose?: boolean;
+  /** The pane's page or file changed (the popped-out window reports it to the main one and titles itself). */
+  onPageChange?: (kind: string, label: string, file: string, path: string) => void;
+}
+
+type ViewerMountFn = (el: HTMLElement, api: ViewerHostApi) => {
+  open: (kind: string, threadId: string, target?: { path?: string; line?: number }) => void;
+  close: () => void;
+  reconcileHas?: (has: RailHas) => void;
+  refreshHeader?: () => void;
+};
+
+type SubId = number | string;
+
+const makeMiniIcon = (paths: string[]) => pathIcon(paths, 13);
+
+function stateDotClass(th: ThreadItem | null): string {
+  if (!th) return "bp-dot-idle";
+  const s = th.status || th.state;
+  if (s === "active" || s === "working") return "bp-dot-work";
+  if (s === "finished") return "bp-dot-done";
+  if (s === "waiting" || s === "asking" || s === "blocked" || s === "failed" || (th.waiting ?? 0) > 0) return "bp-dot-need";
+  return "bp-dot-idle";
+}
+
+/** A thread's age as the sidebar writes it: now, 5m, 3h, 2d. */
+function ageText(ts: number): string {
+  if (!ts) return "";
+  const ms = ts < 10_000_000_000 ? ts * 1000 : ts;
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 60) return "now";
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+  return `${Math.floor(sec / 86400)}d`;
+}
+
+function hasForKind(has: RailHas | undefined, kind: string): boolean {
+  if (!has) return true;
+  if (kind === "board" || kind === "3d") return has.board !== false;
+  if (kind === "schematic") return has.schematic !== false;
+  if (kind === "split") return has.board !== false;
+  if (kind === "mech") return has.mech !== false;
+  if (kind === "gerbers") return has.gerbers !== false;
+  return true;
+}
+
+let hubTheme: "dark" | "light" = "dark";
+let themePref: WebThemePref = (() => {
+  try { return parseThemePref(localStorage.getItem("bp.theme.pref")); } catch { return "auto"; }
+})();
+let hubLocale: string | null = null;
+let localePref: WebLocalePref = (() => {
+  try { return parseLocalePref(localStorage.getItem("bp.locale")); } catch { return "auto"; }
+})();
+
+function applyEffectiveTheme(): void {
+  const resolved = resolveTheme(themePref, hubTheme);
+  document.documentElement.classList.toggle("light", resolved === "light");
+  try { localStorage.setItem("bp.theme", resolved); } catch { /* ignore */ }
+}
+
+function applyHubTheme(theme: string | undefined): void {
+  if (!theme) return;
+  hubTheme = theme === "light" ? "light" : "dark";
+  applyEffectiveTheme();
+}
+
+function applyEffectiveLocale(): void {
+  if (localePref !== "auto") {
+    setLocale(localePref);
+  } else if (hubLocale) {
+    setLocale(hubLocale);
+  } else if (typeof navigator !== "undefined" && navigator.language) {
+    if (!setLocale(navigator.language)) setLocale("en");
+  }
+}
+
+function makeClientId(): string {
+  return `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function mountApp(): void {
+  const root = document.getElementById("root");
+  if (!root) return;
+
+  try {
+    if (localStorage.getItem("bp.theme") === "light") hubTheme = "light";
+    if (resolveTheme(themePref, hubTheme) === "light") document.documentElement.classList.add("light");
+    if (localePref !== "auto") setLocale(localePref);
+  } catch { /* ignore */ }
+
+  // Unified GPUI-style top bar
+  const topbar = document.createElement("header");
+  topbar.className = "bp-topbar";
+  topbar.setAttribute("data-testid", "topbar");
+
+  const sideToggle = document.createElement("button");
+  sideToggle.type = "button";
+  sideToggle.className = "icon bp-side-toggle";
+  sideToggle.textContent = "☰";
+  sideToggle.title = "Toggle sidebar";
+  sideToggle.setAttribute("aria-label", "Toggle sidebar");
+
+  const brand = document.createElement("div");
+  brand.className = "bp-brand";
+  const logo = document.createElement("img");
+  logo.src = "/assets/favicon.svg";
+  logo.alt = "Backplane";
+  logo.className = "bp-logo";
+  const brandName = document.createElement("span");
+  brandName.className = "bp-brand-name bp-hide-phone";
+  brandName.textContent = "Backplane";
+  const sep1 = document.createElement("span");
+  sep1.className = "bp-crumb-sep bp-hide-phone";
+  sep1.textContent = "/";
+  const projCrumb = document.createElement("button");
+  projCrumb.type = "button";
+  projCrumb.className = "bp-crumb-proj bp-hide-phone";
+  projCrumb.setAttribute("data-testid", "crumb-project");
+  projCrumb.disabled = true;
+  let projCrumbTargetId = "";
+  projCrumb.addEventListener("click", () => {
+    if (projCrumbTargetId) openProjectHome(projCrumbTargetId);
+  });
+  // another machine's thread: "ci-fleet · on cloud-hub", as the desktop's bar says it
+  const placeCrumb = document.createElement("span");
+  placeCrumb.className = "bp-crumb-place bp-hide-phone bp-hidden";
+  placeCrumb.setAttribute("data-testid", "crumb-machine");
+  const sep2 = document.createElement("span");
+  sep2.className = "bp-crumb-sep bp-hide-phone";
+  sep2.textContent = "/";
+  const threadCrumb = document.createElement("span");
+  threadCrumb.className = "bp-crumb-thread";
+  threadCrumb.setAttribute("data-testid", "thread-title");
+  const planTopBadge = document.createElement("span");
+  planTopBadge.className = "bp-plan-top-badge bp-hidden";
+  planTopBadge.setAttribute("data-testid", "plan-top-badge");
+  // The one create control: `+ New` in the sidebar's head, and in the top bar while the sidebar is not on show (placeCreate moves it).
+  const menuButton = document.createElement("button");
+  menuButton.type = "button";
+  menuButton.className = "bp-app-trigger";
+  menuButton.setAttribute("data-testid", "create-menu");
+  menuButton.setAttribute("aria-haspopup", "menu");
+  const menuLabel = document.createElement("span");
+  const menuPlus = document.createElement("i");
+  menuPlus.className = "bp-app-plus";
+  menuPlus.textContent = "+";
+  menuButton.append(menuPlus, menuLabel, "⌄");
+  const menu = document.createElement("div");
+  menu.popover = "auto";
+  menu.className = "bp-app-menu";
+  menu.setAttribute("role", "menu");
+  menuButton.popoverTargetElement = menu;
+  const threadItem = document.createElement("button");
+  const projectItem = document.createElement("button");
+  const chatItem = document.createElement("button");
+  for (const [el, id] of [[threadItem, "create-thread"], [projectItem, "create-project"], [chatItem, "create-chat"]] as const) {
+    el.type = "button";
+    el.setAttribute("role", "menuitem");
+    el.setAttribute("data-testid", id);
+  }
+  menu.addEventListener("beforetoggle", (e) => {
+    const open = (e as ToggleEvent).newState === "open";
+    menuButton.setAttribute("aria-expanded", String(open));
+    if (!open) return;
+    threadItem.hidden = !sidebar.newThreadTarget();
+    placeUnder(menu, menuButton);
+  });
+  menu.addEventListener("toggle", (e) => { if ((e as ToggleEvent).newState === "open") menu.querySelector<HTMLElement>("button:not([hidden])")?.focus(); });
+  menu.addEventListener("keydown", (e) => menuKeys(menu, e));
+  threadItem.onclick = () => {
+    menu.hidePopover();
+    const projectId = sidebar.newThreadTarget();
+    if (projectId) executePaletteAction({ type: "new-thread", projectId });
+  };
+  projectItem.onclick = () => executePaletteAction({ type: "new-project" });
+  chatItem.onclick = () => { menu.hidePopover(); executePaletteAction({ type: "new-chat" }); };
+  menu.append(threadItem, projectItem, chatItem);
+  const createTop = document.createElement("div");
+  createTop.className = "bp-create-top";
+  brand.append(logo, brandName, createTop, sep1, projCrumb, placeCrumb, sep2, threadCrumb, planTopBadge);
+
+  // STATE indicator (desktop)
+  const stateBox = document.createElement("div");
+  stateBox.className = "bp-top-state bp-hide-phone bp-hidden";
+  const stateLbl = document.createElement("span");
+  stateLbl.className = "bp-top-state-lbl";
+  stateLbl.textContent = "STATE";
+  const stateDot = document.createElement("span");
+  stateDot.className = "bp-dot bp-dot-idle";
+  const stateWord = document.createElement("span");
+  stateWord.className = "bp-top-state-word";
+  stateBox.append(stateLbl, stateDot, stateWord);
+
+  // Thread action buttons in top bar (Pin, Settle, ▾ menu)
+  const topActs = document.createElement("div");
+  topActs.className = "bp-top-acts bp-hide-phone bp-hidden";
+
+  const pinBtn = document.createElement("button");
+  pinBtn.type = "button";
+  pinBtn.className = "bp-btn-ghost bp-top-act";
+  const pinLbl = document.createElement("span");
+  pinLbl.textContent = t("menu.pin", "Pin");
+  pinBtn.append(makeMiniIcon(["M12 17v5", "M9 3h6l1 7 3 3H5l3-3 1-7z"]), pinLbl);
+
+  const settleBtn = document.createElement("button");
+  settleBtn.type = "button";
+  settleBtn.className = "bp-btn-ghost bp-top-act";
+  const settleLbl = document.createElement("span");
+  settleLbl.textContent = t("menu.settle", "Settle");
+  settleBtn.append(makeMiniIcon(["M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z", "M9 12l2 2 4-4"]), settleLbl);
+
+  const menuWrap = document.createElement("div");
+  menuWrap.className = "bp-menu-wrap";
+  const threadMenuBtn = document.createElement("button");
+  threadMenuBtn.type = "button";
+  threadMenuBtn.className = "bp-btn-ghost bp-top-act";
+  threadMenuBtn.textContent = "▾";
+  threadMenuBtn.title = "Thread menu";
+  threadMenuBtn.setAttribute("aria-label", "Thread menu");
+  threadMenuBtn.setAttribute("data-testid", "thread-menu-btn");
+  const threadMenuPop = document.createElement("div");
+  threadMenuPop.className = "bp-popover bp-hidden";
+  threadMenuPop.setAttribute("data-testid", "thread-menu");
+  menuWrap.append(threadMenuBtn, threadMenuPop);
+
+  // The OS sandbox this thread's agent runs in: shield, profile and mechanism; a press shows what it allows.
+  const sandboxAct: SandboxAct = (action, value, fields, project) => hub.rpc<SandboxPage>("sandbox.page.act", { action, value, fields, project });
+  const sandboxBadge = new SandboxBadge({
+    thread: () => (hub.hasFeature("sandbox") ? selectedThreadId : ""),
+    load: (thread) => hub.rpc<SandboxThread>("sandbox.thread", { thread }),
+    act: sandboxAct,
+    openSettings: () => { void settings.open("agents"); },
+  });
+
+  topActs.append(pinBtn, settleBtn, menuWrap);
+
+  // Right controls: Improvements, command box, settings gear
+  const topRight = document.createElement("div");
+  topRight.className = "bp-top-right";
+
+  const focusBtn = document.createElement("button");
+  focusBtn.type = "button";
+  focusBtn.className = "bp-btn-ghost bp-top-act bp-hide-tablet";
+  focusBtn.setAttribute("data-testid", "focus-btn");
+  focusBtn.hidden = true;
+  focusBtn.style.display = "none";
+  const focusLbl = document.createElement("span");
+  focusLbl.textContent = t("gpui.focus", "Focus");
+  const focusBadge = document.createElement("span");
+  focusBadge.className = "bp-focus-top-badge";
+  focusBadge.hidden = true;
+  focusBtn.append(makeMiniIcon(["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z", "M16.24 7.76l-2.12 6.36-6.36 2.12 2.12-6.36 6.36-2.12z"]), focusLbl, focusBadge);
+
+  const impBtn = document.createElement("button");
+  impBtn.type = "button";
+  impBtn.className = "bp-btn-ghost bp-top-act bp-hide-tablet";
+  impBtn.setAttribute("data-testid", "improvements-btn");
+  const impLbl = document.createElement("span");
+  impLbl.textContent = t("gpui.improvements", "Improvements");
+  impBtn.append(makeMiniIcon(["M12 2l2.4 7.4H22l-6.2 4.5 2.4 7.4L12 16.8l-6.2 4.5 2.4-7.4L2 9.4h7.6z"]), impLbl);
+
+  const cmdBox = document.createElement("button");
+  cmdBox.type = "button";
+  cmdBox.className = "bp-cmd-box bp-hide-tablet";
+  cmdBox.textContent = "> Jump or run a command";
+
+  const settingsBtn = document.createElement("button");
+  settingsBtn.type = "button";
+  settingsBtn.className = "icon bp-top-icon";
+  settingsBtn.title = t("palette.settings", "Settings");
+  settingsBtn.setAttribute("aria-label", t("palette.settings", "Settings"));
+  settingsBtn.setAttribute("data-testid", "settings-btn");
+  settingsBtn.appendChild(makeMiniIcon([
+    "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+    "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z",
+  ]));
+
+  // the crew: Bub and the switcher (SidebarView draws it), first in the group so the command box gives up room before it does
+  const crewHost = document.createElement("div");
+  // while a viewer is popped out: where it is, and one click to bring it up or back (viewer-popout.ts)
+  const popoutChip = document.createElement("div");
+  popoutChip.className = "bp-popout-chip";
+  popoutChip.setAttribute("data-testid", "popout-chip");
+  popoutChip.hidden = true;
+  popoutChip.setAttribute("role", "group");
+  const popoutChipSep = document.createElement("span");
+  popoutChipSep.className = "bp-popout-chip-sep";
+  popoutChipSep.setAttribute("aria-hidden", "true");
+  const popoutFocusBtn = document.createElement("button");
+  popoutFocusBtn.type = "button";
+  popoutFocusBtn.className = "bp-popout-chip-btn";
+  popoutFocusBtn.setAttribute("data-testid", "popout-focus-btn");
+  const popoutDockBtn = document.createElement("button");
+  popoutDockBtn.type = "button";
+  popoutDockBtn.className = "bp-popout-chip-btn is-primary";
+  popoutDockBtn.setAttribute("data-testid", "popout-dock-btn");
+  popoutChip.append(popoutFocusBtn, popoutChipSep, popoutDockBtn);
+  topRight.append(crewHost, focusBtn, impBtn, cmdBox, settingsBtn);
+  topRight.prepend(popoutChip);
+  topbar.append(sideToggle, brand, stateBox, sandboxBadge.el, topActs, topRight); // the shield is its own top-bar item: a phone hides the thread's other actions, never what the agent may touch
+
+  const body = document.createElement("div");
+  body.className = "bp-body";
+
+  const sidebarEl = document.createElement("aside");
+  sidebarEl.className = "bp-sidebar";
+  sidebarEl.setAttribute("data-testid", "sidebar");
+
+  const centerEl = document.createElement("main");
+  centerEl.className = "bp-center";
+
+  const rightAreaEl = document.createElement("div");
+  rightAreaEl.className = "bp-right-area bp-hidden";
+  rightAreaEl.setAttribute("data-testid", "right-area");
+
+  const resizeHandleEl = document.createElement("div");
+  resizeHandleEl.className = "bp-right-resize";
+  resizeHandleEl.setAttribute("data-testid", "viewer-resize-handle");
+
+  const rightTopEl = document.createElement("div");
+  rightTopEl.className = "bp-right-top";
+
+  const viewerEl = document.createElement("section");
+  viewerEl.className = "bp-viewer-pane bp-hidden";
+  viewerEl.setAttribute("data-testid", "viewer-pane");
+
+  const splitDividerEl = document.createElement("div");
+  splitDividerEl.className = "bp-split-divider bp-hidden";
+  splitDividerEl.setAttribute("role", "separator");
+  splitDividerEl.setAttribute("aria-orientation", "vertical");
+  splitDividerEl.setAttribute("data-testid", "viewer-split-divider");
+
+  const secondaryViewerEl = document.createElement("section");
+  secondaryViewerEl.className = "bp-viewer-pane bp-viewer-secondary bp-hidden";
+  secondaryViewerEl.setAttribute("data-testid", "viewer-pane-secondary");
+
+  rightTopEl.append(viewerEl, splitDividerEl, secondaryViewerEl);
+  rightAreaEl.append(resizeHandleEl, rightTopEl);
+
+  const railEl = document.createElement("nav");
+  railEl.className = "bp-rail";
+  railEl.setAttribute("aria-label", "Viewer rail");
+  railEl.setAttribute("data-testid", "viewer-rail");
+
+  body.append(sidebarEl, centerEl, rightAreaEl, railEl);
+  root.append(topbar, body);
+
+  const hub = new HubClient();
+  let sections: SidebarSection[] | null = null;
+  const notifySound = new NotifySoundPlayer();
+  notifySound.installUnlockListeners();
+  async function navigateNotifyTarget(target: WebNotifyTarget): Promise<void> {
+    if (!target.account && !target.settings) {
+      settings.close();
+    }
+    if (target.account || target.settings === "accounts") {
+      void settings.open("accounts");
+      return;
+    }
+    if (target.settings) {
+      void settings.open(target.settings);
+      return;
+    }
+    if (target.room) {
+      subView.close();
+      openSwarm(target.room);
+      return;
+    }
+    if (target.thread) {
+      await openThread(target.thread);
+      if (selectedThreadId !== target.thread || homeProjectId || selectedSwarmId) return;
+      if (target.sub && hub.hasFeature("subview")) {
+        subView.show(target.thread, target.sub);
+      } else {
+        subView.close();
+        if (target.ask || target.secret || target.kind === "ask" || target.kind === "needs_you") {
+          chat.scrollToAsk(target.ask || undefined);
+        }
+      }
+      return;
+    }
+    if (target.link && (target.link.startsWith("backplane://") || target.link.startsWith("bpgpui://"))) {
+      await handleMessageLink(target.link);
+    }
+  }
+  const webNotifier = new WebNotifier({
+    getViewedThread: () => (selectedSwarmId || homeProjectId || settings.isOpen() ? "" : selectedThreadId),
+    onNavigate: (target) => { void navigateNotifyTarget(target); },
+    suppressed: isStreamerOn,
+  });
+  const openSectionFolds = new Set<string>();
+  let sectionsGen = 0;
+  let sectionsRefreshTimer: number | null = null;
+  let projects: ProjectItem[] = [];
+  let threads: ThreadItem[] = [];
+  let bots: BotItem[] = [];
+  let rooms: RoomItem[] = [];
+  let hostDisplayName = "";
+  let favoriteModels: string[] = [];
+  let railItems: RailEntry[] = [];
+  let helloCommands: SlashCommand[] = [];
+  let selectedThreadId = "";
+  let threadGen = 0;
+  let railGen = 0;
+  let threadSubId: SubId | null = null;
+  let olderCursor: string | null = null;
+  let olderInFlightCursor: string | null = null;
+  const seenOlderCursors = new Set<string>();
+  let activeRailKind = "";
+  let secondaryRailKind = "";
+  let lastDesignKind = "board";
+  let viewerFullscreen = false;
+  let viewerWidthPx: number | null = null;
+  let viewerController: ReturnType<ViewerMountFn> | null = null;
+  let secondaryViewerController: ReturnType<ViewerMountFn> | null = null;
+  // a viewer popped out into a window of its own (viewer-popout.ts): one at a time, kept in step with this window
+  const popout = new ViewerPopoutHost({
+    onChange: (st) => {
+      rail.setPopped(st?.kind ?? "");
+      renderPopoutChip();
+      viewerController?.refreshHeader?.();
+      secondaryViewerController?.refreshHeader?.();
+    },
+    onSend: (thread, text) => {
+      if (thread === selectedThreadId) void sendMessage(text);
+    },
+    onDraft: (thread, text) => {
+      if (thread !== selectedThreadId) return;
+      const body = text.trim();
+      const cur = composer.getDraft();
+      const prefix = !cur || cur.endsWith("\n\n") ? "" : cur.endsWith("\n") ? "\n" : "\n\n";
+      composer.setDraft(`${cur}${prefix}${body}\n\n`);
+    },
+    onDock: (kind, thread, target) => {
+      try { window.focus(); } catch { /* ignore */ }
+      if (thread !== activeViewerThread()) return;
+      openViewer(kind, thread, target);
+    },
+  });
+
+  function renderPopoutChip(): void {
+    const st = popout.state();
+    popoutChip.hidden = !st;
+    if (!st) return;
+    const page = railItems.find((it) => it.id === st.kind)?.label;
+    const name = page ? trs(page) : st.kind.charAt(0).toUpperCase() + st.kind.slice(1);
+    const where = `${name} ${t("web.popout.where", "in its own window")}`;
+    popoutChip.setAttribute("aria-label", where);
+    popoutChip.title = where;
+    popoutFocusBtn.textContent = t("web.popout.focus.viewer", "Focus viewer");
+    popoutFocusBtn.title = t("web.popout.focus.tip", "Bring the viewer window to the front");
+    popoutDockBtn.textContent = t("web.popout.dock.back", "Dock back");
+    popoutDockBtn.title = t("web.popout.dock.back.tip", "Put the viewer back in this window and close its own");
+  }
+  popoutFocusBtn.addEventListener("click", () => popout.focus());
+  popoutDockBtn.addEventListener("click", () => popout.dockBack());
+
+  function popOutViewer(kind: string, target: { path?: string } | undefined, secondary: boolean): void {
+    const thread = activeViewerThread();
+    if (!thread || !canPopOut(kind)) return;
+    const rect = (secondary ? secondaryViewerEl : viewerEl).getBoundingClientRect();
+    if (!popout.popOut(kind, thread, target, rect)) {
+      composer.showError(t("web.popout.blocked", "The browser blocked the new window: allow pop-ups for this page to pop the viewer out."));
+      return;
+    }
+    popout.setContext(popoutContext(thread));
+    // the whole pane leaves: both inline panes close (the second one first, or closing the first would promote it)
+    closeSecondaryViewer(false);
+    closeViewer(true, true);
+  }
+
+  /** What the pop-out's header names and which project its BOM / Checks / Plan strip watches. */
+  function popoutContext(thread: string): { thread: string; title: string; project: string; root: string } {
+    const th = threads.find((x) => x.id === thread);
+    const proj = th?.project ? projects.find((p) => p.id === th.project) : homeProjectId ? projects.find((p) => p.id === homeProjectId) : undefined;
+    return { thread, title: th?.title?.trim() || "", project: proj?.title?.trim() || "", root: proj?.root || "" };
+  }
+
+  function threadTitleOf(id: string): string {
+    return threads.find((x) => x.id === id)?.title?.trim() || "";
+  }
+  const projectHostThread = new Map<string, string>();
+  const hostPaneState = new Map<string, { primary: string; secondary: string }>();
+  const draftStore = new DraftStore<PendingAttachment>();
+  let shellHashes: Record<string, string> = {};
+  const threadCache = new SnapshotCache<{
+    entries: EntryItem[];
+    ids: string[];
+    olderCursor: string | null;
+    review: ReviewBar | null;
+    unanswered: UnansweredNotice | null;
+    rail: RailEntry[];
+    hashes: Record<string, string>;
+    work?: Work | null;
+  }>();
+
+  // Project Home: the page a project's name opens (feature `projecthome`); it covers the thread and its composer until a thread is opened
+  let homeProjectId = "";
+  let homeGen = 0;
+  const projectHome = new ProjectHomeView(centerEl, {
+    onEditor: id => void openEditor(hub, `project-home-${id}`, "", 1),
+    onNewThread: (projectId) => { void createThread(projectId); },
+    onOpenThread: (id) => { void openThread(id); },
+    onOpenViewer: (kind) => { void openRailAction(kind, false); },
+    onRetry: (projectId) => { void openProjectHome(projectId); },
+  });
+
+  function closeProjectHome(): void {
+    if (!homeProjectId) return;
+    homeProjectId = "";
+    homeGen++;
+    centerEl.classList.remove("bp-home-open");
+    projectHome.hide();
+    sidebar.setSelectedProject("");
+    updateHeader();
+  }
+
+  /** A project by the id the hub's requests take: a section row's id may carry its place before a `|`. */
+  function projectOf(projectId: string): ProjectItem | undefined {
+    return projects.find((p) => p.id === projectId) ?? projects.find((p) => rawProjectId(p.id) === projectId);
+  }
+
+  /** The home's thread rows: the hub's own list for the project, in its order. */
+  async function loadHomeThreads(projectId: string, gen: number): Promise<void> {
+    try {
+      const res = await hub.rpc<{ threads?: ThreadItem[] }>("threads.list", { project: projectId, limit: 50, archived: false });
+      if (gen !== homeGen || homeProjectId !== projectId) return;
+      const rows: HomeThreadRow[] = (res.threads ?? []).filter((th) => !th.swarm).map((th) => ({
+        id: th.id,
+        title: th.title,
+        dot: stateDotClass(th),
+        status: th.status || th.state || "",
+        age: ageText(th.updatedAt),
+        settled: th.settled,
+      }));
+      projectHome.setThreads(rows);
+    } catch {
+      if (gen === homeGen && homeProjectId === projectId) projectHome.setThreads([]);
+    }
+  }
+
+  let selectedSwarmId = "";
+  const swarmView = new SwarmView(centerEl, {
+    onLoad: async (room, since) => {
+      const res = await hub.rpc("swarm.get", since ? { room, since } : { room });
+      const data = parseSwarmBoard(res);
+      if (selectedSwarmId === room) updateHeader();
+      return data;
+    },
+    onPost: async (room, text, attachments) => {
+      await hub.rpc("swarm.post", { room, text, attachments, clientId: makeClientId() });
+    },
+    canDeletePosts: () => hub.hasFeature("delete"),
+    onDeletePost: async (room, id) => {
+      try { await hub.rpc("room.post.delete", postDeleteParams(room, id)); }
+      catch (e) { composer.showError(trs(deleteError(e, "That post is not in this room (it may already be deleted)."))); throw e; }
+    },
+    onAct: async (room, action, thread) => {
+      await hub.rpc("swarm.act", thread ? { room, action, thread } : { room, action });
+      void refreshSections();
+      void focusView.refresh();
+    },
+    // Add member, here or on a linked machine: the hub starts it there and refuses in plain words what it cannot (an unlinked or offline machine)
+    onLoadPicker: (thread) => hub.rpc("thread.picker", { thread }),
+    onAdd: async (room, m) => {
+      const p: Record<string, unknown> = { room, action: "add", provider: m.provider };
+      if (m.model) p.model = m.model;
+      if (m.role) p.role = m.role;
+      if (m.machine) p.machine = m.machine;
+      await hub.rpc("swarm.act", p);
+      void refreshSections();
+    },
+    onOpenThread: (id) => { void openThread(id); },
+    onLoadImage: async (entryId, path) => {
+      try {
+        const params: Record<string, unknown> = { entry: entryId, path };
+        if (hub.hasFeature("blobs")) params.metaOnly = true;
+        const res = await hub.rpc<{ mime?: string; data?: string; blob?: string }>("message.image", params);
+        if (res.blob && res.blob.startsWith("/blob/")) return { url: res.blob };
+        if (res.mime && res.data) return { mime: res.mime, data: res.data };
+      } catch { /* ignore */ }
+      return null;
+    },
+  });
+
+  function closeSwarm(): void {
+    if (!selectedSwarmId) return;
+    selectedSwarmId = "";
+    centerEl.classList.remove("bp-swarm-open");
+    swarmView.hide();
+    updateHeader();
+    if (selectedThreadId) void refreshRail(selectedThreadId, threadGen);
+  }
+
+  function openSwarm(roomId: string): void {
+    const id = rawThreadId(roomId);
+    if (!id) return;
+    closeProjectHome();
+    closeViewer(true);
+    voice.cancel();
+    composer.closeModelPicker();
+    selectedSwarmId = id;
+    centerEl.classList.add("bp-swarm-open");
+    sidebarEl.classList.remove("bp-sidebar-open");
+    sidebar.setSelected(`@room:${id}`);
+    swarmView.open(id);
+    updateHeader();
+    void refreshRail(`@room:${id}`, threadGen);
+  }
+
+  function activeViewerThread(): string {
+    if (homeProjectId) {
+      return projectHostThread.get(homeProjectId) || `project-home-${homeProjectId}`;
+    }
+    return selectedThreadId;
+  }
+
+  function activeHostThreadInfo(): { id: string; title: string } | null {
+    if (!homeProjectId) return null;
+    const hostId = projectHostThread.get(homeProjectId) || "";
+    if (!hostId || hostId.startsWith("project-home-")) return null;
+    const th = threads.find((x) => x.id === hostId);
+    const title = th?.title?.trim() || "";
+    if (!title) return null;
+    return { id: hostId, title };
+  }
+
+  function saveHostPaneState(hostId?: string): void {
+    const key = hostId || activeViewerThread();
+    if (!key) return;
+    if (!activeRailKind && !secondaryRailKind) {
+      hostPaneState.delete(key);
+    } else {
+      hostPaneState.set(key, { primary: activeRailKind, secondary: secondaryRailKind });
+    }
+  }
+
+  function restoreHostPaneState(hostId: string): void {
+    if (hostId && popout.state()) {
+      // detached: the pop-out follows the thread; nothing opens inline until it is docked
+      popout.followThread(hostId, threadTitleOf(hostId));
+      popout.setContext(popoutContext(hostId));
+      return;
+    }
+    const saved = hostId ? hostPaneState.get(hostId) : undefined;
+    if (!saved || !saved.primary) {
+      if (activeRailKind || secondaryRailKind) {
+        closeSecondaryViewer(false);
+        closeViewer(false, false);
+      }
+      return;
+    }
+    openViewer(saved.primary, hostId, undefined, false);
+    if (saved.secondary && saved.secondary !== saved.primary) {
+      openSecondaryViewer(saved.secondary, hostId, false);
+    } else if (secondaryRailKind) {
+      closeSecondaryViewer(false);
+    }
+  }
+
+  function openProjectHome(projectId: string): boolean {
+    if (!projectId || !hub.hasFeature("projecthome")) return false;
+    closeSwarm();
+    voice.cancel();
+    composer.closeModelPicker();
+    homeProjectId = projectId;
+    const gen = ++homeGen;
+    const proj = projectOf(projectId);
+    centerEl.classList.add("bp-home-open");
+    sidebarEl.classList.remove("bp-sidebar-open");
+    projectHome.show({ id: projectId, title: proj?.title ?? projectId });
+    sidebar.setSelectedProject(projectId);
+    updateHeader();
+    const knownHost = projectHostThread.get(projectId) || "";
+    restoreHostPaneState(knownHost);
+    void refreshRail(`@project:${projectId}`, threadGen);
+    void loadHomeThreads(projectId, gen);
+    void hub.rpc("project.home", { project: projectId })
+      .then((res) => {
+        if (gen === homeGen && homeProjectId === projectId) projectHome.setData(parseProjectHome(res));
+      })
+      .catch((e) => {
+        if (gen !== homeGen || homeProjectId !== projectId) return;
+        projectHome.setError(e instanceof Error && e.message ? e.message : t("web.home.error", "Could not load this project."));
+      });
+    return true;
+  }
+
+  const sidebar = new SidebarView(sidebarEl, {
+    onSelectThread: (id) => {
+      if (id === selectedThreadId && threadSubId !== null) {
+        closeProjectHome();
+        sidebarEl.classList.remove("bp-sidebar-open");
+        return;
+      }
+      void openThread(id);
+    },
+    onFilterChange: (q) => {
+      sidebarFilterQuery = q;
+      if (sidebarFilterTimer !== null) window.clearTimeout(sidebarFilterTimer);
+      sidebarFilterTimer = window.setTimeout(() => {
+        sidebarFilterTimer = null;
+        void refreshSections();
+      }, 35);
+    },
+    onNewThread: (projectId) => { void createThread(projectId); },
+    onOpenProject: (projectId) => openProjectHome(rawProjectId(projectId)),
+    canOpenProject: () => hub.hasFeature("projecthome"),
+    onSelectBot: (bot) => { void openThread(bot.thread); },
+    onDeleteBot: async (bot) => {
+      await hub.rpc("bot.delete", { bot: bot.id });
+      const res = await hub.rpc<{ bots?: BotItem[]; rooms?: RoomItem[] }>("bots.list", {}).catch(() => null);
+      if (res) {
+        bots = res.bots ?? [];
+        rooms = res.rooms ?? [];
+      } else {
+        bots = bots.filter((b) => b.id !== bot.id);
+      }
+      draftStore.clear(bot.thread);
+      if (selectedThreadId === bot.thread) {
+        selectedThreadId = ""; void sandboxBadge.refresh();
+        composer.setDraft("", false, false);
+        composer.setAttachments([]);
+        chat.setThread(null, [], false, null, null);
+        updateHeader();
+      }
+      sidebar.setData(projects, threads, bots, rooms);
+    },
+    onDeleteRoom: async (room) => {
+      await hub.rpc("room.delete", { room: room.id });
+      const res = await hub.rpc<{ bots?: BotItem[]; rooms?: RoomItem[] }>("bots.list", {}).catch(() => null);
+      if (res) {
+        bots = res.bots ?? [];
+        rooms = res.rooms ?? [];
+      } else {
+        rooms = rooms.filter((r) => r.id !== room.id);
+      }
+      sidebar.setData(projects, threads, bots, rooms);
+    },
+    onQuickOpenViewer: (projectId, kind) => {
+      const existing = threads.find((th) => th.project === projectId && !th.archived && !th.swarm);
+      const go = async (): Promise<void> => {
+        if (existing) await openThread(existing.id);
+        else await createThread(projectId);
+        if (selectedThreadId) {
+          activeRailKind = kind;
+          rail.setActive(kind);
+          viewerController?.open(kind, selectedThreadId);
+        }
+      };
+      void go();
+    },
+    onThreadAct: (id, action) => { void runThreadAct(id, action); },
+    onSnoozeRow: (value) => {
+      void hub.rpc("sidebar.act", { action: "row-snooze", value })
+        .then(() => refreshSections())
+        .catch(() => {});
+    },
+    onToggleSection: (toggle) => {
+      if (openSectionFolds.has(toggle)) openSectionFolds.delete(toggle);
+      else openSectionFolds.add(toggle);
+      void refreshSections();
+      void focusView.refresh();
+    },
+    onToggleProjectFold: (projectKey) => {
+      void hub.rpc("sidebar.act", { action: "project-fold", value: projectKey })
+        .then(() => refreshSections())
+        .catch(() => {});
+    },
+    onFolderAct: (action, value) => {
+      void hub.rpc("sidebar.act", { action, value })
+        .then(() => refreshSections())
+        .catch(() => {});
+    },
+    onSidebarAct: (action, value) => {
+      void hub.rpc("sidebar.act", { action, value })
+        .then(() => refreshSections())
+        .catch(() => {});
+    },
+    onCollapseSidebar: () => {
+      sidebarEl.classList.remove("bp-sidebar-open");
+      sidebarEl.classList.add("bp-sidebar-collapsed");
+    },
+    onShowSidebar: () => {
+      sidebarEl.classList.remove("bp-sidebar-collapsed");
+      if (window.matchMedia("(max-width: 960px)").matches) sidebarEl.classList.add("bp-sidebar-open");
+    },
+    onNeedAct: async (a) => {
+      const go = needPress(a, true);
+      if (!go) return;
+      if (go.kind === "board") { openSwarm(go.room); return; }
+      if (go.kind === "thread") { void openThread(go.id); return; }
+      if (go.kind !== "call") return;
+      const next = needAfter(await hub.rpc(go.method, go.params));
+      if (next?.kind === "thread") void openThread(next.id);
+      void refreshSections();
+      void focusView.refresh();
+    },
+    hasRoomView: true,
+    onSelectSwarm: (id) => { openSwarm(id); },
+    onPickMachine: (value) => {
+      machinePick = value;
+      saveMachinePick(value);
+      notifySound.reset(); // another list is no news
+      void refreshSections();
+    },
+    onManageMachines: (add) => { void settings.open("machines", add ? "machines-linked" : undefined); },
+    onSettleSwarm: (roomId) => {
+      void hub.rpc("sidebar.act", { action: "swarm-settle", value: roomId })
+        .then(() => refreshSections())
+        .catch(() => {});
+    },
+    onNewChat: () => { void createThread(CHATS); },
+    onMoveToProject: (id) => openMoveToProject(id),
+    onMoveToMachine: (id, targets) => openMoveToMachine(id, targets),
+    onDismissHomeMove: () => {
+      void hub.rpc<{ home?: HomeInfo }>("home.move.dismiss", {})
+        .then((res) => {
+          if (res?.home !== undefined) {
+            homeInfo = res.home ?? null;
+            if (presenceInfo) void hub.rpc<{ presence?: PresenceInfo | null }>("presence.get", {}).then((r) => { presenceInfo = r?.presence ?? null; sidebar.setHome(homeInfo, presenceInfo); }).catch(() => {});
+            sidebar.setHome(homeInfo, presenceInfo);
+            if (settings.isOpen()) void settings.refresh();
+      if (hub.hasFeature("onboard")) void onboard.refresh();
+          }
+        })
+        .catch(() => {});
+    },
+    onOpenSettings: () => settings.open("machines"),
+    onRetryHomeMove: (to: string) => {
+      void hub.rpc("home.move", { to }).catch(() => {
+        settings.open("machines");
+      });
+    },
+  }, crewHost);
+
+  const chat = new ChatView(centerEl, {
+    onEditor: path => { if (selectedThreadId) void openEditor(hub, selectedThreadId, path); },
+    hub,
+    onOpenSideTerminal: () => {
+      if (activeRailKind !== "terminal") openViewer("terminal");
+    },
+    onFocusComposer: () => { composer.focus(); },
+    onAddProject: () => executePaletteAction({ type: "new-project" }),
+    onNewChat: () => { void createThread(CHATS); },
+    onStarterPrompt: (text) => {
+      composer.setDraft(text);
+      composer.focus();
+    },
+    onOpenPalette: () => { palette.open(); },
+    hasProjects: () => projects.length > 0,
+    onLoadOlder: () => { void loadOlderEntries(); },
+    onGoToEntry: (id) => { void goToEntry(id); },
+    onOpenLink: (href, project) => { void handleMessageLink(href, project); },
+    // a pill's Open: a thread, a project's page, a bot's conversation (the web has no page for a plain room, so a room's pill has no Open)
+    canOpenRef: (kind, id) => kind === "thread" || kind === "project" || (kind === "bot" && bots.some((b) => b.id === id)),
+    onOpenRef: (kind, id) => {
+      if (kind === "thread") void openThread(id);
+      else if (kind === "project") openProjectHome(rawProjectId(id));
+      else if (kind === "bot") { const b = bots.find((x) => x.id === id); if (b) void openThread(b.thread); }
+    },
+    onAckPush: (id, acked) => { void hub.rpc("push.ack", { id, acked }).catch(() => {}); },
+    onAckAllPush: (threadId) => { void hub.rpc("push.ack_all", { thread: threadId }).catch(() => {}); },
+    onOpenAccounts: () => { openAccounts(); },
+    onAnswerAsk: (askId, answer) => {
+      if (answer.startsWith("__oauth__:")) {
+        const [, authAction, serverId] = answer.split(":");
+        if (authAction && serverId) {
+          void hub.rpc<{ open_url?: string }>("mcp.page.act", {
+            action: authAction,
+            value: serverId,
+            callback_mode: "hub",
+            origin: window.location.origin,
+            ui: {},
+            fields: {},
+          }).then((reply) => {
+            if (reply?.open_url && /^https?:\/\//i.test(reply.open_url)) {
+              window.open(reply.open_url, "_blank", "noopener,noreferrer");
+            }
+          }).catch((e) => {
+            const msg = e instanceof Error ? e.message : "Could not start sign-in";
+            composer.showError(msg);
+          });
+          return;
+        }
+      }
+      void hub.rpc("ask.answer", { ask: askId, answer }).catch((e) => {
+        const msg = e instanceof Error ? e.message : "Could not send answer";
+        if (!chat.showProposalError(askId, msg)) composer.showError(msg);
+      });
+    },
+    onDecideApproval: async (params) => {
+      try {
+        const res = await hub.rpc<{ stale?: boolean; label_key?: string }>(
+          "approval.cards.act",
+          params as unknown as Record<string, unknown>,
+        );
+        if (res?.stale) {
+          chat.showStaleApprovalBanner(res.label_key || "approval.stale");
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : "Could not save approval";
+        composer.showError(msg);
+      }
+    },
+    onOpenPermissions: () => {
+      void settings.open("permissions");
+    },
+    onGetProjectName: (projectId) => {
+      const p = projects.find((x) => x.id === projectId) ?? projects.find((x) => rawProjectId(x.id) === projectId);
+      return p?.title ?? "";
+    },
+    onBotTaskAction: async (row, actionId) => {
+      try {
+        const updated = await hub.rpc<import("./bot-tasks").TaskRowView>("bot.tasks.act", {
+          realm: "realm" in row && typeof row.realm === "string" && row.realm ? row.realm : "personal",
+          bot_id: row.bot_id,
+          action_id: row.action_id,
+          action: actionId,
+        });
+        const list = await hub.rpc<{ tasks?: import("./bot-tasks").TaskRowView[] }>("bot.tasks.get", {
+          bot_id: row.bot_id,
+        });
+        const tasks = list.tasks ?? (updated ? [updated] : []);
+        chat.setBotTasks(tasks, preDispatchForTasks(tasks));
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : "Could not update task";
+        composer.showError(msg);
+      }
+    },
+    onToggleReview: (nextOn) => {
+      if (!selectedThreadId) return;
+      const gen = threadGen;
+      void hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: selectedThreadId, on: nextOn })
+        .then((r) => { if (gen === threadGen) chat.setReview(r.review ?? null); })
+        .catch(() => {});
+    },
+    onUnansweredAction: (action, value) => {
+      if (!selectedThreadId) return;
+      if (action === "again" || action === "thread-again") {
+        void hub.rpc("thread.again", { thread: selectedThreadId, value }).catch(() => {});
+      } else {
+        void hub.rpc("thread.act", { thread: selectedThreadId, action, value }).catch(() => {});
+      }
+    },
+    // feature `delete`: the hub deletes and pushes `entry.removed` (the row goes then); a refusal is its sentence
+    canDeleteEntries: () => hub.hasFeature("delete"),
+    onDeleteEntry: (entry) => {
+      const thread = selectedThreadId;
+      if (!thread) return;
+      hub.rpc("message.delete", deleteParams(thread, entry.id))
+        .then(() => { if (selectedThreadId === thread) chat.removeEntry(entry.id); })
+        .catch((e) => composer.showError(trs(deleteError(e, "That message is not in this thread (it may already be deleted)."))));
+    },
+    onReplyEntry: (entry) => {
+      // feature `reply`: the hub keeps the desktop's <in_reply_to> block (docs/PHONE-DATA.md); an older hub: the first line quoted in the draft
+      if (!hub.hasFeature("reply")) {
+        const firstLine = (entry.text || "").split("\n")[0]?.slice(0, 100) ?? "";
+        if (firstLine) composer.prependDraft(`> ${firstLine}\n`);
+        return;
+      }
+      if (!entry.text || !entry.text.trim() || entry.live || entry.id.startsWith("local-")) return;
+      startReply({ id: entry.id, text: entry.text, role: entry.kind === "user" ? "user" : "assistant" });
+    },
+    onRetryLocal: (cid) => {
+      if (outbox.retry(cid)) {
+        syncOutboxBubbles(selectedThreadId);
+        void flushOutbox();
+      }
+    },
+    onEditLocal: (cid) => {
+      const removed = outbox.remove(cid);
+      if (removed && removed.thread === selectedThreadId) {
+        composer.setDraft(draftWithEdit(composer.getDraft(), removed.text));
+        if (removed.replyTo && !replying) {
+          startReply({ id: removed.replyTo.id, text: removed.replyTo.text, role: "assistant" });
+        }
+      }
+      syncOutboxBubbles(selectedThreadId);
+    },
+    onDismissLocal: (cid) => {
+      outbox.remove(cid);
+      syncOutboxBubbles(selectedThreadId);
+    },
+    onLoadImage: async (entryId, path) => {
+      try {
+        const params: Record<string, unknown> = { entry: entryId, path };
+        if (hub.hasFeature("blobs")) params.metaOnly = true;
+        const res = await hub.rpc<{ mime?: string; data?: string; blob?: string }>("message.image", params);
+        if (res.blob && res.blob.startsWith("/blob/")) return { url: res.blob };
+        if (res.mime && res.data) return { mime: res.mime, data: res.data };
+      } catch { /* ignore */ }
+      return null;
+    },
+  });
+
+  function effectivePlanMode(th: ThreadItem | null): PlanModeInfo | null {
+    if (!th) return null;
+    if (th.planMode) return th.planMode;
+    if (th.provider === "claude") return { phase: "off", interaction: "default", once: false };
+    return null;
+  }
+
+  function applyPlanModeRpc(method: string, params: Record<string, unknown>): void {
+    if (!selectedThreadId) return;
+    const gen = threadGen;
+    const tid = selectedThreadId;
+    void hub.rpc<{ thread?: ThreadItem }>(method, params)
+      .then((res) => {
+        if (gen !== threadGen || selectedThreadId !== tid) return;
+        if (res.thread) {
+          const idx = threads.findIndex((x) => x.id === res.thread!.id);
+          if (idx >= 0) threads[idx] = res.thread;
+          else threads.unshift(res.thread);
+          sidebar.setData(projects, threads, bots, rooms);
+          chat.updateThreadMeta(res.thread);
+          updateHeader();
+          composer.setState(true, res.thread.state === "working");
+        }
+      })
+      .catch((e) => {
+        if (gen === threadGen && selectedThreadId === tid) {
+          composer.showError(e instanceof Error ? e.message : "Could not change Plan mode");
+        }
+      });
+  }
+
+  // the thread's Background work, over the composer (work-strip.ts)
+  const workStrip = new WorkStrip(centerEl,
+    (a) => hub.rpc("work.act", a).then(() => undefined),
+    (thread) => { void openThread(thread); },
+    (thread, key) => { if (hub.hasFeature("subview")) subView.show(thread, key); });
+  // one subagent's own view, over the thread (sub-view.ts)
+  const subView = new SubViewPane(centerEl,
+    (thread, key) => hub.rpc("thread.sub", { thread, key }),
+    (a) => hub.rpc("work.act", a).then(() => undefined));
+
+  // what waits for the agent, over the composer (queue-strip.ts): read again whenever it may have moved
+  const m7LiveEl = document.createElement("div");
+  m7LiveEl.className = "bp-m7-live";
+  m7LiveEl.setAttribute("data-testid", "m7-live-cards");
+  m7LiveEl.style.display = "none";
+  m7LiveEl.style.flexDirection = "column";
+  m7LiveEl.style.gap = "8px";
+  m7LiveEl.style.padding = "6px 8px";
+
+  function mountM7IntoFocus(hasCards: boolean): void {
+    const emptyEl = sidebarEl.querySelector(".bp-focus-clear") as HTMLElement | null;
+    const focusHost = emptyEl?.parentElement ?? (sidebarEl.querySelector('[data-testid="sidebar-list"]') as HTMLElement | null);
+    if (focusHost && m7LiveEl.parentElement !== focusHost) {
+      if (emptyEl) focusHost.insertBefore(m7LiveEl, emptyEl);
+      else focusHost.prepend(m7LiveEl);
+    }
+    if (emptyEl) emptyEl.style.display = hasCards ? "none" : "";
+    m7LiveEl.style.display = hasCards ? "flex" : "none";
+  }
+
+  async function refreshM7Live(): Promise<void> {
+    try {
+      const [smRes, mcRes] = await Promise.all([
+        hub.rpc("prompt.second_machine.get", {}).catch(() => null) as Promise<{ prompt?: SecondMachinePromptView | null } | null>,
+        hub.rpc("bot.memory.conflicts", { uid: "uber" }).catch(() => null) as Promise<{ conflicts?: MemoryConflictCard[] } | null>,
+      ]);
+      m7LiveEl.replaceChildren();
+      if (smRes?.prompt) {
+        const el = renderSecondMachinePrompt(smRes.prompt, { readOnly: true });
+        if (el) m7LiveEl.appendChild(el);
+      }
+      if (mcRes?.conflicts?.length) {
+        const el = renderMemoryConflicts(mcRes.conflicts, { readOnly: true });
+        if (el) m7LiveEl.appendChild(el);
+      }
+      mountM7IntoFocus(m7LiveEl.childElementCount > 0);
+    } catch { /* keep current cards */ }
+  }
+
+  async function refreshQueue(thread: string): Promise<void> {
+    if (!thread || !hub.hasFeature("queue")) return;
+    try {
+      const raw = await hub.rpc("thread.queue", { thread }) as { rows?: Array<{ msg?: string; delivery?: DeliveryView | null }> };
+      const q = parseQueue(raw);
+      if (thread === selectedThreadId) {
+        queueStrip.set(thread, q);
+        composer.setDeliveryRows(raw?.rows, (actionId, msgId) => {
+          if (actionId === "remove" || actionId === "cancel") {
+            void hub.rpc("outbox.remove", { of: thread, msg: msgId }).finally(() => { void refreshQueue(thread); });
+          }
+        });
+      }
+    } catch { /* the strip keeps what it shows */ }
+  }
+  const queueStrip = new QueueStrip(centerEl, async (thread, b) => {
+    try {
+      const text = queueEditText(b, await hub.rpc("queue.act", queueActParams(thread, b)));
+      if (text && thread === selectedThreadId) composer.setDraft(draftWithEdit(composer.getDraft(), text));
+    } finally {
+      await refreshQueue(thread);
+    }
+  });
+
+  let voice: VoiceController;
+  const composer = new ComposerView(centerEl, {
+    onSend: (text, attachments, videos) => {
+      if (selectedThreadId) draftStore.clear(selectedThreadId);
+      void sendMessage(text, attachments, videos);
+    },
+    onRunCommand: (text) => {
+      if (selectedThreadId) draftStore.clear(selectedThreadId);
+      void runSlashCommand(text);
+    },
+    onDraftChange: (text) => {
+      if (selectedThreadId) draftStore.set(selectedThreadId, text);
+    },
+    onInterrupt: () => {
+      if (selectedThreadId) void hub.rpc("turn.interrupt", { thread: selectedThreadId }).catch(() => {});
+    },
+    onComplete: (text, caret) => hub.rpc<Completion>("composer.complete", {text, caret, thread: selectedThreadId}),
+    onQueryMentions: async (q, kind, before) => {
+      try {
+        const res = await hub.rpc<{ items?: MentionItem[] }>("mentions.list", { q, kind, before, limit: 10, thread: selectedThreadId });
+        return res.items ?? [];
+      } catch {
+        return [];
+      }
+    },
+    onResolveSkills: async (text) => {
+      if (!selectedThreadId || !hub.hasFeature("skillrefs")) return [];
+      try {
+        const res = await hub.rpc<{ refs?: MessageRef[] }>("mentions.resolve", { thread: selectedThreadId, text });
+        return res.refs ?? [];
+      } catch {
+        return [];
+      }
+    },
+    onToggleVoice: () => { void voice.toggle(); },
+    onCyclePlanMode: () => {
+      const th = threads.find((x) => x.id === selectedThreadId) ?? null;
+      const pm = effectivePlanMode(th);
+      if (!pm || !selectedThreadId) return;
+      if (pm.interaction !== "plan") {
+        applyPlanModeRpc("thread.planonce", { thread: selectedThreadId, on: true });
+      } else if (pm.once) {
+        applyPlanModeRpc("thread.pick", { thread: selectedThreadId, action: "interaction", value: "plan" });
+      } else {
+        applyPlanModeRpc("thread.pick", { thread: selectedThreadId, action: "interaction", value: "default" });
+      }
+    },
+    onSetPlanMode: (mode) => {
+      if (!selectedThreadId) return;
+      if (mode === "once") {
+        applyPlanModeRpc("thread.planonce", { thread: selectedThreadId, on: true });
+      } else if (mode === "always") {
+        applyPlanModeRpc("thread.pick", { thread: selectedThreadId, action: "interaction", value: "plan" });
+      } else {
+        applyPlanModeRpc("thread.pick", { thread: selectedThreadId, action: "interaction", value: "default" });
+      }
+    },
+    getFavoriteModels: () => favoriteModels,
+    onLoadModelPicker: async () => {
+      if (!selectedThreadId) return null;
+      return hub.rpc("thread.picker", { thread: selectedThreadId });
+    },
+    onSelectModel: async (provider, model) => {
+      if (!selectedThreadId) return;
+      const gen = threadGen;
+      const tid = selectedThreadId;
+      try {
+        const res = await hub.rpc<{ thread?: ThreadItem }>("thread.model", { thread: tid, provider, model });
+        if (gen !== threadGen || selectedThreadId !== tid) return;
+        if (res.thread) {
+          const idx = threads.findIndex((x) => x.id === res.thread!.id);
+          if (idx >= 0) threads[idx] = res.thread;
+          else threads.unshift(res.thread);
+          sidebar.setData(projects, threads, bots, rooms);
+          chat.updateThreadMeta(res.thread);
+          updateHeader();
+          composer.setState(true, res.thread.state === "working");
+        }
+      } catch (e) {
+        if (gen === threadGen && selectedThreadId === tid) {
+          composer.showError(e instanceof Error ? e.message : "Could not switch model");
+        }
+      }
+    },
+    onSelectEffort: async (effort) => {
+      if (!selectedThreadId) return;
+      const gen = threadGen;
+      const tid = selectedThreadId;
+      try {
+        const res = await hub.rpc<{ thread?: ThreadItem }>("thread.pick", { thread: tid, action: "effort", value: effort });
+        if (gen !== threadGen || selectedThreadId !== tid) return;
+        if (res.thread) {
+          const idx = threads.findIndex((x) => x.id === res.thread!.id);
+          if (idx >= 0) threads[idx] = res.thread;
+          else threads.unshift(res.thread);
+          sidebar.setData(projects, threads, bots, rooms);
+          chat.updateThreadMeta(res.thread);
+          updateHeader();
+        }
+      } catch (e) {
+        if (gen === threadGen && selectedThreadId === tid) {
+          composer.showError(e instanceof Error ? e.message : "Could not set effort");
+        }
+      }
+    },
+    onToggleFavorite: async (provider, model, on) => {
+      const res = await hub.rpc<{ favorites?: string[] }>("models.favorite", { provider, model, on });
+      if (Array.isArray(res.favorites)) {
+        favoriteModels = res.favorites;
+        return favoriteModels;
+      }
+      return null;
+    },
+    onFetchUsage: async () => {
+      if (!selectedThreadId) return null;
+      return hub.rpc<{ usage?: import("./usage-popover").UsagePayload | null; combo?: import("./usage-popover").UsageCombo | null }>(
+        "thread.usage",
+        { thread: selectedThreadId },
+      );
+    },
+    onUsageAction: (act) => {
+      if (act === "compact") {
+        void sendMessage("/compact", []);
+      } else if (act === "accounts") {
+        openAccounts();
+      }
+    },
+    onBudgetAction: (action, value) => {
+      if (!selectedThreadId) return;
+      const tid = selectedThreadId;
+      void hub.rpc("thread.budget", { thread: tid, action, value })
+        .then(() => { if (selectedThreadId === tid) void openThread(tid); })
+        .catch((e) => {
+          if (selectedThreadId === tid) {
+            composer.showError(e instanceof Error ? e.message : "Could not update task budget");
+          }
+        });
+    },
+    onQuotaAction: (action) => {
+      if (!selectedThreadId) return;
+      const tid = selectedThreadId;
+      void hub.rpc("thread.quota", { thread: tid, action })
+        .then(() => { if (selectedThreadId === tid) void openThread(tid); })
+        .catch((e) => {
+          if (selectedThreadId === tid) {
+            composer.showError(e instanceof Error ? e.message : "Could not update quota pause");
+          }
+        });
+    },
+  });
+
+  voice = new VoiceController(hub, {
+    getThreadId: () => selectedThreadId,
+    getDraft: () => composer.getDraft(),
+    getCaret: () => composer.getCaret(),
+    setDraft: (text) => composer.setDraft(text),
+    setRecording: (active) => composer.setVoiceRecording(active),
+    setLevel: (level) => composer.setVoiceLevel(level),
+    showError: (msg) => composer.showError(msg),
+  });
+
+  function activeSidebarWidth(): number {
+    const style = window.getComputedStyle(sidebarEl);
+    if (style.display === "none" || style.position === "fixed") return 0;
+    return sidebarEl.getBoundingClientRect().width;
+  }
+
+  function applyViewerWidth(): void {
+    if (viewerFullscreen || viewerWidthPx === null || window.innerWidth <= 600) {
+      rightAreaEl.style.width = "";
+      return;
+    }
+    const railW = railEl.getBoundingClientRect().width || 72;
+    const sideW = activeSidebarWidth();
+    viewerWidthPx = clampWebViewerWidth(
+      window.innerWidth,
+      window.innerWidth - railW - viewerWidthPx,
+      railW,
+      sideW
+    );
+    rightAreaEl.style.width = `${viewerWidthPx}px`;
+  }
+
+  function syncRightArea(): void {
+    const viewerOpen = activeRailKind !== "";
+    const splitOpen = viewerOpen && secondaryRailKind !== "";
+    const panelOpen = mgmt.isOpen();
+    if (!viewerOpen || activeRailKind !== "mech") {
+      viewerFullscreen = false;
+    }
+    rightAreaEl.classList.toggle("bp-hidden", !viewerOpen && !panelOpen);
+    rightAreaEl.classList.toggle("bp-has-viewer", viewerOpen);
+    rightAreaEl.classList.toggle("bp-has-split", splitOpen);
+    rightAreaEl.classList.toggle("bp-has-mgmt", panelOpen);
+    rightAreaEl.classList.toggle("bp-viewer-wide", viewerOpen && (activeRailKind === "mech" || splitOpen));
+    body.classList.toggle("bp-has-viewer", viewerOpen);
+    body.classList.toggle("bp-viewer-fullscreen", viewerFullscreen);
+    splitDividerEl.classList.toggle("bp-hidden", !splitOpen);
+    secondaryViewerEl.classList.toggle("bp-hidden", !splitOpen);
+    applyViewerWidth();
+  }
+
+  let dragActive = false;
+  const onResizeMove = (ev: PointerEvent): void => {
+    if (!dragActive) return;
+    const railW = railEl.getBoundingClientRect().width || 72;
+    const sideW = activeSidebarWidth();
+    viewerWidthPx = clampWebViewerWidth(window.innerWidth, ev.clientX, railW, sideW);
+    rightAreaEl.style.width = `${viewerWidthPx}px`;
+  };
+  const endResizeDrag = (): void => {
+    if (!dragActive) return;
+    dragActive = false;
+    document.body.classList.remove("bp-resizing");
+    window.removeEventListener("pointermove", onResizeMove);
+    window.removeEventListener("pointerup", endResizeDrag);
+    window.removeEventListener("pointercancel", endResizeDrag);
+  };
+  resizeHandleEl.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0 || viewerFullscreen) return;
+    ev.preventDefault();
+    dragActive = true;
+    document.body.classList.add("bp-resizing");
+    try { resizeHandleEl.setPointerCapture(ev.pointerId); } catch {}
+    window.addEventListener("pointermove", onResizeMove);
+    window.addEventListener("pointerup", endResizeDrag);
+    window.addEventListener("pointercancel", endResizeDrag);
+  });
+  resizeHandleEl.addEventListener("dblclick", () => {
+    viewerWidthPx = null;
+    rightAreaEl.style.width = "";
+  });
+  window.addEventListener("resize", () => {
+    if (viewerWidthPx !== null && !viewerFullscreen) applyViewerWidth();
+  });
+
+  const mgmt = new MgmtStrip(rightTopEl, rightAreaEl, {
+    hub,
+    getThreadId: () => selectedThreadId,
+    getThreadGen: () => threadGen,
+    onSendText: (text) => { void sendMessage(text); },
+    onInsertDraft: (text) => {
+      const body = text.trim();
+      if (!body) return;
+      const cur = composer.getDraft();
+      const prefix = !cur || cur.endsWith("\n\n") ? "" : cur.endsWith("\n") ? "\n" : "\n\n";
+      composer.setDraft(`${cur}${prefix}${body}\n\n`);
+      composer.focus();
+    },
+    onOpenChange: () => syncRightArea(),
+  });
+
+  function renameThread(th: ThreadItem): void {
+    const next = window.prompt("Rename thread", th.title || "");
+    if (!next || !next.trim()) return;
+    void hub.rpc<{ thread?: ThreadItem }>("thread.act", { thread: th.id, action: "rename", title: next.trim() })
+      .then((res) => {
+        if (res.thread) {
+          threads = threads.map((x) => (x.id === res.thread!.id ? res.thread! : x));
+          updateHeader();
+          void refreshSections();
+      void focusView.refresh();
+        }
+      })
+      .catch((e) => {
+        composer.showError(e instanceof Error ? e.message : "Could not rename thread");
+      });
+  }
+
+  function executePaletteAction(act: PaletteAction): void {
+    switch (act.type) {
+      case "project":
+        openProjectHome(act.id);
+        break;
+      case "thread":
+        void openThread(act.id);
+        break;
+      case "rail":
+        if (!selectedThreadId && act.id !== "terminal") break;
+        if (activeRailKind === act.id) closeViewer();
+        else openViewer(act.id);
+        break;
+      case "thread-act":
+        if (selectedThreadId) void runThreadAct(selectedThreadId, act.action);
+        break;
+      case "new-thread":
+        void createThread(act.projectId);
+        break;
+      case "new-project":
+        if (menu.matches(":popover-open")) menu.hidePopover();
+        if (!addProject.isOpen()) addProject.open({ mode: "folder" });
+        break;
+      case "new-chat":
+        void createThread(CHATS);
+        break;
+      case "move-project":
+        if (selectedThreadId) openMoveToProject(selectedThreadId);
+        break;
+      case "rename": {
+        const th = threads.find((x) => x.id === selectedThreadId);
+        if (th) renameThread(th);
+        break;
+      }
+      case "prev-thread":
+      case "next-thread": {
+        const list = threads.filter((x) => !x.archived && !x.swarm);
+        if (list.length < 2) break;
+        const idx = list.findIndex((x) => x.id === selectedThreadId);
+        const step = act.type === "next-thread" ? 1 : -1;
+        const next = list[(idx < 0 ? 0 : idx + step + list.length) % list.length];
+        if (next) void openThread(next.id);
+        break;
+      }
+      case "command":
+        if (act.runDirectly) {
+          void runSlashCommand(act.word);
+        } else {
+          composer.beginCommand(act.word);
+          composer.focus();
+        }
+        break;
+      case "improvements":
+        void openImprovementsModal();
+        break;
+      case "sidebar-act":
+        void hub.rpc("sidebar.act", { action: act.action, value: act.value })
+          .then(() => refreshSections())
+          .catch(() => {});
+        break;
+      case "settings":
+        void settings.open();
+        break;
+      case "sidebar":
+        sidebarEl.classList.toggle("bp-sidebar-open");
+        sidebarEl.classList.toggle("bp-sidebar-collapsed");
+        break;
+      case "streamer":
+        setStreamer(!isStreamerOn());
+        break;
+    }
+  }
+
+  const palette = new CommandPalette(root, {
+    getState: () => ({
+      selectedThreadId,
+      threads,
+      projects,
+      bots,
+      railItems,
+      commands: helloCommands,
+      streamerOn: isStreamerOn(),
+      sections: sections ?? undefined,
+    }),
+    onSearch: async (q) => {
+      if (!hub.hasFeature("search")) return { threads: [], projects: [], messages: [] };
+      return hub.rpc<PaletteSearchResult>("search", { q, limit: 20 });
+    },
+    onExecute: executePaletteAction,
+  });
+
+  function refreshCreate() {
+    const group = t("project.create.group", "New");
+    menuLabel.textContent = group;
+    menuButton.setAttribute("aria-label", group);
+    function item(el: HTMLButtonElement, label: string, id: string, hint = shortcut(id)) {
+      el.textContent = label;
+      if (hint) {
+        const key = document.createElement("span");
+        key.textContent = hint;
+        el.append(key);
+      }
+    }
+    item(threadItem, t("thread.new", "New thread"), "new");
+    item(projectItem, t("project.create.menu", "New project…"), "new-project");
+    item(chatItem, t("chats.new.noproject", "New chat (no project)"), "new-chat", newChatKeyHint());
+  }
+  /** One create control, always where it can be seen: in the sidebar's head while that shows, else in the top bar. */
+  function placeCreate() {
+    const slot = getComputedStyle(sidebarEl).display === "none" ? createTop : sidebar.createSlot;
+    if (menuButton.parentElement === slot) return;
+    if (menu.matches(":popover-open")) menu.hidePopover();
+    slot.append(menuButton, menu);
+  }
+  placeCreate();
+  new ResizeObserver(placeCreate).observe(sidebarEl);
+  refreshCreate();
+  window.addEventListener("bp-keybinds-changed", refreshCreate);
+  const addProject = new AddProjectDialog(root, {
+    hub,
+    onProjectAdded: (project) => {
+      // as a phone does after project.add (no starter thread from the hub): its first thread, opened
+      void refreshSections();
+      void focusView.refresh();
+      if (project.id) void createThread(project.id);
+    },
+    onCloneDone: (job) => {
+      void refreshSections();
+      void focusView.refresh();
+      if (job.thread) void openThread(job.thread);
+    },
+  });
+
+  async function openRailAction(id: string, asSplit: boolean): Promise<void> {
+    if (id === "commands") {
+      palette.open();
+      return;
+    }
+    if (homeProjectId) {
+      const pid = homeProjectId;
+      let hostId = projectHostThread.get(pid) || `project-home-${pid}`;
+      if (hostId.startsWith("project-home-") && projectRailNeedsEnsure(id) && hub.hasFeature("rail.project")) {
+        try {
+          const res = await hub.rpc<{ rail?: RailEntry[]; has?: RailHas; host?: string }>("viewer.rail", {
+            project: pid,
+            page: id,
+            ensure: true,
+          });
+          if (homeProjectId !== pid) return;
+          if (typeof res.host === "string" && res.host) {
+            hostId = res.host;
+            projectHostThread.set(pid, hostId);
+          }
+          if (Array.isArray(res.rail)) {
+            railItems = res.rail;
+            rail.setItems(res.rail);
+          }
+          void refreshSections();
+      void focusView.refresh();
+          void loadHomeThreads(pid, homeGen);
+        } catch {
+          return;
+        }
+      }
+      if (asSplit && activeRailKind) {
+        if (secondaryRailKind === id) closeSecondaryViewer(true);
+        else if (activeRailKind !== id) openSecondaryViewer(id, hostId, true);
+        return;
+      }
+      if (activeRailKind === id) closeViewer(true, true);
+      else openViewer(id, hostId, undefined, true);
+      return;
+    }
+    if (!selectedThreadId) return;
+    if (asSplit && activeRailKind) {
+      if (secondaryRailKind === id) closeSecondaryViewer(true);
+      else if (activeRailKind !== id) openSecondaryViewer(id, selectedThreadId, true);
+      return;
+    }
+    if (activeRailKind === id) closeViewer(true, true);
+    else openViewer(id, selectedThreadId, undefined, true);
+  }
+
+  const rail = new RailView(
+    railEl,
+    (id) => { void openRailAction(id, false); },
+    (id) => { void openRailAction(id, true); }
+  );
+
+  let homeInfo: HomeInfo | null = null;
+  let fleetInfo: FleetInfo | null = null;
+  let presenceInfo: PresenceInfo | null = null;
+  let noProvider: NoProviderNotice | null = null;
+  async function openMachineTerminal(link: string,name: string) {
+    const url = new URL("/assets/terminal.js", window.location.origin).href;
+    const mod: typeof import("./viewers/terminal") = await import(url);
+    mod.openMachineTerminal(hub,link,name);
+  }
+
+  const focusView = new FocusView(hub, (snap) => {
+    focusBtn.hidden = !snap.enabled;
+    focusBtn.style.display = snap.enabled ? "" : "none";
+    const n = snap.pendingCount ?? 0;
+    focusBadge.hidden = !snap.enabled || n <= 0;
+    focusBadge.textContent = n > 0 ? String(n) : "";
+    sidebar.setExecutiveFocus(Boolean(snap.enabled), n, () => { void focusView.open(); });
+  });
+
+  connectKeys((method,params)=>hub.rpc(method,{...params}));
+  const settings = new SettingsModal(root, {
+    onGetApprovalGrants: async () => {
+      const res = await hub.rpc<{ grants?: import("./permissions-grants").PersonalApprovalGrantView[] }>("approval.grants.get", {});
+      return res.grants ?? [];
+    },
+    onRevokeApprovalGrant: async (id) => {
+      const res = await hub.rpc<{ grants?: import("./permissions-grants").PersonalApprovalGrantView[] }>("approval.grants.revoke", { id });
+      return res.grants ?? [];
+    },
+    onGetFocusSettings: async () => {
+      const snap = await focusView.refresh();
+      return { enabled: snap.enabled, soloCalendar: snap.soloCalendar, rhythm: snap.rhythm };
+    },
+    onSetFocusSetting: async (key, value) => {
+      await hub.rpc("focus.setting.set", { key, value });
+      const snap = await focusView.refresh();
+      return { enabled: snap.enabled, soloCalendar: snap.soloCalendar, rhythm: snap.rhythm };
+    },
+    onLoadDevices: async () => {
+      const res = await hub.rpc<{ rows?: SettingsRow[] }>("devices.page", {});
+      return res.rows ?? [];
+    },
+    onDevicesAct: async (action, value) => {
+      await hub.rpc("devices.page.act", { action, value });
+    },
+    machineSetup: {
+      allowed: () => hub.getState() === "connected" && hub.hasFeature("machineSetupOwner"),
+      page: () => hub.rpc("machines.setup.page", {}),
+      act: request => hub.rpc("machines.setup.act", {...request}),
+      terminal: (link,name) => void openMachineTerminal(link,name),
+    },
+    onMachineTerminal: openMachineTerminal,
+    onGetHome: () => homeInfo,
+    onGetHubName: () => hostDisplayName,
+    onGetFleet: () => fleetInfo,
+    onGetNoProvider: () => noProvider,
+    onGetHostEditor: async () => {
+      const thread = selectedThreadId || (homeProjectId && `project-home-${homeProjectId}`);
+      if (!thread) return null;
+      const info = await hub.rpc<{editor?:string}>("files.reveal", {thread, path:"", how:"editor-info"});
+      return info.editor ?? null;
+    },
+    onGetThemePref: () => themePref,
+    onSetThemePref: (next) => {
+      themePref = next;
+      try {
+        if (next === "auto") localStorage.removeItem("bp.theme.pref");
+        else localStorage.setItem("bp.theme.pref", next);
+      } catch { /* ignore */ }
+      applyEffectiveTheme();
+    },
+    onGetHubTheme: () => hubTheme,
+    onGetNotifySound: () => notifySound.isEnabled(),
+    onSetNotifySound: async (on) => {
+      notifySound.setEnabled(on);
+      if (hub.getState() === "connected") {
+        await hub.rpc("notify.page.act", {
+          action: "setting",
+          value: on ? "notify.sound=on" : "notify.sound=off",
+          fields: {},
+        }).catch(() => {});
+      }
+    },
+    onTestNotifySound: () => notifySound.playTest(),
+    onGetLocalePref: () => localePref,
+    onSetLocalePref: (next) => {
+      localePref = next;
+      try {
+        if (next === "auto") localStorage.removeItem("bp.locale");
+        else localStorage.setItem("bp.locale", next);
+      } catch { /* ignore */ }
+      applyEffectiveLocale();
+    },
+    hasRing: () => hub.hasFeature("ringnotes"),
+    onRingList: async (q) => parseRingList(await hub.rpc("ring.list", { q })),
+    onRingHear: async (note, engine) => { await hub.rpc("ring.hear", { note, engine }); },
+    hasMcp: () => hub.hasFeature("mcpsettings"),
+    onMcpPage: async (ui, fields) => hub.rpc("mcp.page", { ui, fields }),
+    onMcpAct: async (action, value, ui, fields, extra) => hub.rpc("mcp.page.act", { action, value, ui, fields, ...(extra ?? {}) }),
+    hasSkills: () => hub.hasFeature("skillsettings"),
+    onSkillsPage: async (ui, fields) => hub.rpc("skill.page", { ui, fields }),
+    hasSandbox: () => hub.hasFeature("sandbox"),
+    onSandboxPage: async () => hub.rpc<SandboxPage>("sandbox.page", {}),
+    onSandboxAct: sandboxAct,
+    onSandboxChanged: () => sandboxBadge.soon(0),
+    onSkillsAct: async (action, value, ui, fields) => hub.rpc("skill.page.act", { action, value, ui, fields }),
+    onLoadLimits: async editors => hub.rpc("limits.get", {editors, thread:selectedThreadId}),
+    onLoadEnterprise: async () => hub.rpc("enterprise", { op: "status" }),
+    onAccountsPage: async () => hub.rpc("accounts.page", {}),
+    onAccountsUsage: () => (hub.hasFeature("accounts.usage") ? (frame) => hub.rpc("accounts.usage", { frame }) : undefined),
+    onAccountView: async (profile) => hub.rpc("account.view", { profile }),
+    onAccountAct: async (params) => hub.rpc("account.act", params),
+    onSyncEnterprise: async () => hub.rpc("enterprise", { op: "sync_now" }),
+    onEnterpriseLink: async (link) => hub.rpc("enterprise", { op: link ? "autolink_reconnect" : "autolink_unlink" }),
+    onSetLimit: async (key, value) => {
+      await hub.rpc("limits.set", { key, value });
+    },
+    onOpenThread: (id) => { void openThread(id); },
+    onLoadPushStatus: async () => hub.rpc("push.status", {}),
+    onNotifyAct: async (action, value, fields) => {
+      await hub.rpc("notify.page.act", { action, value, fields: fields ?? {} });
+    },
+    onPushTest: async (force) => hub.rpc("push.test", { force }),
+    onFleetUpdateStatus: async () => hub.rpc("fleet.update.status", {}),
+    onFleetUpdateStart: async (machines, providers, retryFailed) => hub.rpc("fleet.update.start", { ...(machines ? { machines } : {}), ...(providers ? { providers } : {}), ...(retryFailed ? { retryFailed: true } : {}) }),
+    onFleetUpdateCancel: async () => hub.rpc("fleet.update.cancel", {}),
+    onFleetUpdateSettings: async (patch) => hub.rpc("fleet.update.settings", patch),
+    onOpenChange: () => { sendDeskLook(); },
+    onLogout: () => signOut(() => {
+      try { clearSidebarCache(window.localStorage); } catch { /* ignore */ }
+      hub.disconnect();
+      window.location.replace("/");
+    }),
+  });
+  const onboardResumeEl = document.createElement("button");
+  onboardResumeEl.type = "button";
+  onboardResumeEl.className = "bp-ob-resume-banner bp-hidden";
+  onboardResumeEl.setAttribute("data-testid", "ob-resume-banner");
+  onboardResumeEl.addEventListener("click", () => { void onboard.open("resume"); });
+  sidebarEl.prepend(onboardResumeEl);
+
+  let onboardAccountsPanel: AccountsPanel | null = null;
+  const onboard = new OnboardOverlay({
+    rpc: (method, params) => hub.rpc(method, params),
+    onClose: (land) => {
+      onboardAccountsPanel?.dispose();
+      onboardAccountsPanel = null;
+      sendDeskLook();
+      void loadLists().then(() => {
+        if (!land) return;
+        if (land.kind === "thread") {
+          void openThread(land.id);
+        } else if (land.kind === "bot") {
+          const b = bots.find((x) => x.id === land.id);
+          if (b?.thread) void openThread(b.thread);
+        }
+      });
+    },
+    onOpenAccounts: () => { void settings.open("accounts"); },
+    onResumeChange: (resume) => {
+      if (resume?.label) {
+        onboardResumeEl.textContent = trs(resume.label);
+        onboardResumeEl.classList.remove("bp-hidden");
+      } else {
+        onboardResumeEl.classList.add("bp-hidden");
+      }
+    },
+    mountConnectPanel: (host) => {
+      onboardAccountsPanel?.dispose();
+      onboardAccountsPanel = new AccountsPanel({
+        page: () => hub.rpc("accounts.page", {}),
+        view: (profile) => hub.rpc("account.view", { profile }),
+        act: async (params) => {
+          const res = await hub.rpc("account.act", params as unknown as Record<string, unknown>);
+          if (onboard.isOpen()) void hub.rpc("onboard.check", {}).catch(() => {});
+          return res;
+        },
+        hubName: () => hostDisplayName,
+      });
+      host.append(onboardAccountsPanel.root);
+      void onboardAccountsPanel.load();
+    },
+  });
+  (window as unknown as Record<string, unknown>).__bpRenderOnboard = renderOnboardTour;
+  const deskPresence = new DeskPresenceTracker();
+
+  function activeViewedThread(): string {
+    if (homeProjectId || selectedSwarmId || settings.isOpen()) return "";
+    return selectedThreadId;
+  }
+
+  function sendDeskLook(force = false): void {
+    if (hub.getState() !== "connected" || !hub.hasFeature("look")) return;
+    const thread = activeViewedThread();
+    const focused = document.visibilityState === "visible" && document.hasFocus();
+    const payload = deskPresence.poll(thread, focused, Date.now(), force);
+    if (!payload) return;
+    void hub.rpc("desk.look", { ...payload }).catch(() => {});
+  }
+
+  function noteDeskInteraction(): void {
+    if (hub.getState() !== "connected" || !hub.hasFeature("look")) return;
+    const thread = activeViewedThread();
+    const focused = document.visibilityState === "visible" && document.hasFocus();
+    const payload = deskPresence.noteInteraction(thread, focused, Date.now());
+    if (!payload) return;
+    void hub.rpc("desk.look", { ...payload }).catch(() => {});
+  }
+
+  document.addEventListener("visibilitychange", () => sendDeskLook());
+  window.addEventListener("focus", () => sendDeskLook());
+  window.addEventListener("blur", () => sendDeskLook());
+  window.addEventListener("keydown", () => noteDeskInteraction(), { passive: true });
+  window.addEventListener("pointerdown", () => noteDeskInteraction(), { passive: true });
+  window.addEventListener("wheel", () => noteDeskInteraction(), { passive: true });
+  window.addEventListener("touchstart", () => noteDeskInteraction(), { passive: true });
+  window.setInterval(() => sendDeskLook(), DESK_LOOK_BEAT_MS);
+  function applyNoProvider(next: NoProviderNotice | null): void {
+    noProvider = next;
+    chat.setNoProvider(next);
+    if (settings.isOpen()) void settings.refresh();
+  }
+  function openAccounts(): void {
+    void settings.openToAccounts();
+  }
+  function showSendError(err: unknown, fallback: string): void {
+    const rawMsg = err instanceof Error ? err.message : fallback;
+    const rpcErr = err instanceof HubRpcError ? err : null;
+    const code = rpcErr?.code;
+    const machine = rpcErr?.machine;
+    const msg =
+      code === "no_provider_remote" && machine
+        ? t(
+            "provider.notice.senderr.remote",
+            "No AI provider connected on {machine}. Open Settings → Accounts on {machine} to connect Claude, Codex, Antigravity, or another provider.",
+          ).replaceAll("{machine}", machine)
+        : rawMsg;
+    composer.showError(
+      msg,
+      isLocalNoProviderError(rawMsg, code)
+        ? { label: t("provider.notice.button", "Open Settings → Accounts"), onClick: openAccounts }
+        : undefined,
+    );
+  }
+
+  pinBtn.addEventListener("click", () => {
+    const th = threads.find((x) => x.id === selectedThreadId);
+    if (th) void runThreadAct(th.id, th.pinned ? "unpin" : "pin");
+  });
+  settleBtn.addEventListener("click", () => {
+    const th = threads.find((x) => x.id === selectedThreadId);
+    if (th) void runThreadAct(th.id, th.settled ? "unsettle" : "settle");
+  });
+  const threadContext = new ThreadContextDialog(root, (thread, decision) =>
+    decision ? hub.rpc("thread.context.mcp", { thread, ...decision }) : hub.rpc("thread.context", { thread }));
+  threadMenuBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const th = threads.find((x) => x.id === selectedThreadId);
+    if (!th) return;
+    if (!threadMenuPop.classList.contains("bp-hidden")) {
+      threadMenuPop.classList.add("bp-hidden");
+      return;
+    }
+    const items: Array<{ label: string; danger?: boolean; testId?: string; run: () => void }> = [
+      {
+        label: "Rename…",
+        run: () => renameThread(th),
+      },
+      {
+        label: t("thread.move_machine", "Move to machine…"),
+        testId: "thread-menu-move-machine",
+        run: () => {
+          const isRemote = th.id.includes("~");
+          const targets: Array<{ label: string; value: string; note?: string }> = [];
+          if (isRemote) {
+            targets.push({ label: "This machine (here)", value: `${th.id}\u001f@here` });
+          } else {
+            const hereName = (hub.hello?.name || "").toLowerCase();
+            for (const m of fleetInfo?.machines ?? []) {
+              const name = (m.name || "").trim();
+              const mid = (m.mid || "").trim();
+              if (!name && !mid) continue;
+              if (mid === "here" || mid === "local" || (hereName && name.toLowerCase() === hereName)) continue;
+              const to = name || mid;
+              const offline = m.state === "away" || m.state === "off" || m.state === "offline";
+              targets.push({
+                label: name || mid,
+                value: `${th.id}\u001f${to}`,
+                note: offline ? "Offline — will queue until back" : undefined,
+              });
+            }
+          }
+          openMoveToMachine(th.id, targets);
+        },
+      },
+      { label: th.pinned ? t("menu.unpin", "Unpin") : t("menu.pin", "Pin"), run: () => { void runThreadAct(th.id, th.pinned ? "unpin" : "pin"); } },
+      { label: th.settled ? t("phone.unsettle", "Unsettle") : t("menu.settle", "Settle"), run: () => { void runThreadAct(th.id, th.settled ? "unsettle" : "settle"); } },
+      { label: th.archived ? "Unarchive" : "Archive", run: () => { void runThreadAct(th.id, th.archived ? "unarchive" : "archive"); } },
+      {
+        label: "Delete",
+        danger: true,
+        run: () => {
+          if (window.confirm("Delete this thread?")) void runThreadAct(th.id, "delete");
+        },
+      },
+    ];
+    if (hub.hasFeature("threadContext")) items.unshift({ label: t("thread.context.title", "Context & Prompt"), run: () => threadContext.open(th.id) });
+    const frag = document.createDocumentFragment();
+    for (const it of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bp-popover-item" + (it.danger ? " danger" : "");
+      if (it.testId) btn.setAttribute("data-testid", it.testId);
+      btn.textContent = it.label;
+      btn.addEventListener("click", () => {
+        threadMenuPop.classList.add("bp-hidden");
+        it.run();
+      });
+      frag.appendChild(btn);
+    }
+    threadMenuPop.replaceChildren(frag);
+    threadMenuPop.classList.remove("bp-hidden");
+  });
+  document.addEventListener("click", () => threadMenuPop.classList.add("bp-hidden"));
+
+  async function openImprovementsModal(): Promise<void> {
+    const backdrop = document.createElement("div");
+    backdrop.className = "bp-modal-backdrop";
+    backdrop.setAttribute("data-testid", "improvements-modal");
+    const modal = document.createElement("div");
+    modal.className = "bp-modal";
+    const head = document.createElement("div");
+    head.className = "bp-modal-head";
+    const h2 = document.createElement("h2");
+    h2.textContent = t("gpui.improvements", "Improvements");
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "icon";
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", () => backdrop.remove());
+    head.append(h2, closeBtn);
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "bp-modal-body";
+    bodyEl.textContent = "Loading…";
+    modal.append(head, bodyEl);
+    backdrop.appendChild(modal);
+    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.remove(); });
+    root?.appendChild(backdrop);
+
+    try {
+      const res = await hub.rpc<{ project?: string; projects?: Array<{ id: string; title?: string; name?: string }> }>("improvements.projects", {});
+      const list = res.projects ?? [];
+      if (list.length === 0) {
+        bodyEl.textContent = "No projects available for Improvements.";
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const p of list) {
+        const row = document.createElement("div");
+        row.className = "bp-set-row";
+        const info = document.createElement("div");
+        info.className = "bp-set-info";
+        info.textContent = p.title || p.name || p.id;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = p.id === res.project ? "primary" : "";
+        btn.textContent = p.id === res.project ? "Active" : "Select";
+        btn.addEventListener("click", () => {
+          void hub.rpc("improvements.project", { project: p.id })
+            .then(() => backdrop.remove())
+            .catch(() => {});
+        });
+        row.append(info, btn);
+        frag.appendChild(row);
+      }
+      bodyEl.replaceChildren(frag);
+    } catch (e) {
+      bodyEl.textContent = e instanceof Error ? e.message : "Could not load Improvements.";
+    }
+  }
+
+  /** Move to project…: a chat that belongs to no project goes to the project picked, with all it says (`thread.move_project`). */
+  function openMoveToProject(threadId: string): void {
+    const th = threads.find((x) => x.id === threadId);
+    const backdrop = document.createElement("div");
+    backdrop.className = "bp-modal-backdrop";
+    backdrop.setAttribute("data-testid", "move-project-modal");
+    const modal = document.createElement("div");
+    modal.className = "bp-modal";
+    const head = document.createElement("div");
+    head.className = "bp-modal-head";
+    const h2 = document.createElement("h2");
+    h2.textContent = t("chats.move", "Move to project…");
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "icon";
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", () => backdrop.remove());
+    head.append(h2, closeBtn);
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "bp-modal-body";
+    const note = document.createElement("div");
+    note.className = "bp-move-note";
+    note.textContent = th?.title || "";
+    const err = document.createElement("div");
+    err.className = "bp-move-err";
+    bodyEl.append(note);
+    const list = moveTargets(projects);
+    if (list.length === 0) {
+      const none = document.createElement("div");
+      none.textContent = t("chats.move.none", "No project to move it to. Add a project first.");
+      bodyEl.appendChild(none);
+    }
+    for (const p of list) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "bp-move-row";
+      row.textContent = p.title || p.id;
+      row.setAttribute("data-testid", `move-project-${p.id}`);
+      row.addEventListener("click", () => {
+        void hub.rpc<{ thread?: ThreadItem }>("thread.move_project", { thread: threadId, project: p.id })
+          .then((res) => {
+            if (res.thread) threads = threads.map((x) => (x.id === res.thread!.id ? res.thread! : x));
+            else threads = threads.map((x) => (x.id === threadId ? { ...x, project: p.id } : x));
+            sidebar.setData(projects, threads, bots, rooms);
+            updateHeader();
+            void refreshSections();
+      void focusView.refresh();
+            backdrop.remove();
+          })
+          .catch((e) => { err.textContent = e instanceof Error ? e.message : "Could not move the chat"; });
+      });
+      bodyEl.appendChild(row);
+    }
+    bodyEl.appendChild(err);
+    modal.append(head, bodyEl);
+    backdrop.appendChild(modal);
+    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.remove(); });
+    root?.appendChild(backdrop);
+  }
+
+  /** Move to machine…: move or continue a thread on another paired machine (`thread.move_machine`). */
+  function openMoveToMachine(
+    threadId: string,
+    targets: Array<{ label: string; value: string; note?: string }>,
+  ): void {
+    const th = threads.find((x) => x.id === threadId);
+    const backdrop = document.createElement("div");
+    backdrop.className = "bp-modal-backdrop";
+    backdrop.setAttribute("data-testid", "move-machine-modal");
+    const modal = document.createElement("div");
+    modal.className = "bp-modal";
+    const head = document.createElement("div");
+    head.className = "bp-modal-head";
+    const h2 = document.createElement("h2");
+    h2.textContent = t("thread.move_machine", "Move to machine…");
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "bp-modal-close";
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", () => backdrop.remove());
+    head.append(h2, closeBtn);
+
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "bp-modal-body";
+    const intro = document.createElement("p");
+    intro.className = "bp-move-note";
+    intro.textContent = th?.title
+      ? `Move "${th.title}" with its conversation context and git state to another paired machine.`
+      : "Move this thread with its conversation context and git state to another paired machine.";
+    const noteInput = document.createElement("input");
+    noteInput.type = "text";
+    noteInput.placeholder = "Optional handoff note for the agent…";
+    noteInput.className = "bp-input";
+    noteInput.setAttribute("data-testid", "move-machine-note");
+    noteInput.style.cssText = "width:100%;margin-bottom:10px;padding:6px 8px;box-sizing:border-box;";
+    const err = document.createElement("div");
+    err.className = "bp-form-err";
+    bodyEl.append(intro, noteInput);
+
+    for (const target of targets) {
+      const to = target.value.includes("\u001f") ? target.value.split("\u001f")[1] : target.value;
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "bp-move-row";
+      row.setAttribute("data-testid", `move-machine-target-${to}`);
+      row.textContent = target.note ? `${target.label} (${target.note})` : target.label;
+      row.addEventListener("click", () => {
+        row.disabled = true;
+        err.textContent = "";
+        void hub.rpc<{ state?: string; thread?: string; note?: string; machine?: string }>("thread.move_machine", {
+          thread: threadId,
+          to,
+          note: noteInput.value.trim(),
+          queue_if_away: true,
+        })
+          .then((res) => {
+            backdrop.remove();
+            void refreshSections();
+      void focusView.refresh();
+            if (res.state === "moved" && res.thread) {
+              void openThread(res.thread);
+            }
+          })
+          .catch((e) => {
+            row.disabled = false;
+            err.textContent = e instanceof Error ? e.message : "Could not move thread";
+          });
+      });
+      bodyEl.appendChild(row);
+    }
+
+    bodyEl.appendChild(err);
+    modal.append(head, bodyEl);
+    backdrop.appendChild(modal);
+    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.remove(); });
+    root?.appendChild(backdrop);
+  }
+
+  focusBtn.addEventListener("click", () => { void focusView.open(); });
+  impBtn.addEventListener("click", () => { void openImprovementsModal(); });
+  cmdBox.addEventListener("click", () => palette.open());
+  settingsBtn.addEventListener("click", () => { void settings.open(); });
+  sideToggle.addEventListener("click", () => {
+    sidebarEl.classList.toggle("bp-sidebar-open");
+    sidebarEl.classList.toggle("bp-sidebar-collapsed");
+  });
+
+  function updateHeader(): void {
+    // a project's home or swarm board is on show: the bar names it and offers nothing of a thread
+    const sw = !homeProjectId && selectedSwarmId ? swarmView.currentRoom() : null;
+    const th = homeProjectId || selectedSwarmId ? null : threads.find((x) => x.id === selectedThreadId) ?? null;
+    const proj = homeProjectId
+      ? projectOf(homeProjectId) ?? { id: homeProjectId, title: homeProjectId }
+      : sw?.project
+        ? projectOf(sw.project)
+        : th ? projectOf(th.project) : undefined;
+    if (homeProjectId && proj) projectHome.setTitle(proj.title);
+    // a chat that belongs to no project says so where a project's name would be
+    const chat = !homeProjectId && !selectedSwarmId && th?.project === CHATS;
+    projCrumbTargetId = projectCrumbTarget({
+      homeProjectId,
+      selectedSwarmId,
+      swarmProject: sw?.project,
+      threadProject: th?.project,
+      projects,
+      hasProjectHome: hub.hasFeature("projecthome"),
+    });
+    projCrumb.textContent = chat ? t("chats.title", "Chats") : (proj?.title ?? "");
+    projCrumb.classList.toggle("bp-hidden", !proj && !chat);
+    projCrumb.classList.toggle("is-clickable", Boolean(projCrumbTargetId));
+    projCrumb.disabled = !projCrumbTargetId;
+    if (projCrumbTargetId) {
+      const tip = t("web.home.open", "Open project home");
+      projCrumb.title = tip;
+      projCrumb.setAttribute("aria-label", `${tip}: ${proj?.title ?? projCrumbTargetId}`);
+    } else {
+      projCrumb.removeAttribute("title");
+      projCrumb.removeAttribute("aria-label");
+    }
+    placeCrumb.textContent = th?.mark?.label ? `· ${th.mark.label}` : "";
+    placeCrumb.title = th?.mark?.name ?? "";
+    placeCrumb.classList.toggle("bp-hidden", !th?.mark?.label);
+    sep1.classList.toggle("bp-hidden", !proj && !chat);
+    sep2.classList.toggle("bp-hidden", !th && !selectedSwarmId);
+    threadCrumb.textContent = selectedSwarmId
+      ? (sw?.name || selectedSwarmId)
+      : (th ? (th.title || "Untitled thread") : "");
+
+    const pm = effectivePlanMode(th);
+    sendDeskLook();
+    composer.setPlanMode(pm);
+    if (!pm || pm.phase === "off") {
+      planTopBadge.classList.add("bp-hidden");
+      planTopBadge.classList.remove("is-exec");
+      planTopBadge.textContent = "";
+    } else {
+      planTopBadge.classList.remove("bp-hidden");
+      planTopBadge.classList.toggle("is-exec", pm.phase === "executing");
+      planTopBadge.title = t("gpui.planmode.tip", "Plan before acting (1 turn, always, or off)");
+      planTopBadge.textContent = pm.phase === "armed" && pm.once
+        ? t("gpui.planmode.top.once", "Plan (1 turn)")
+        : pm.phase === "armed"
+          ? t("gpui.mgmt.plan.tab", "Plan")
+          : pm.phase === "planning"
+            ? t("gpui.planmode.top.planning", "Planning")
+            : pm.phase === "pending"
+              ? t("gpui.planmode.top.pending", "Review plan")
+              : t("gpui.planmode.top.executing", "Building plan");
+    }
+
+    stateBox.classList.toggle("bp-hidden", !th);
+    topActs.classList.toggle("bp-hidden", !th);
+    if (th) {
+      stateDot.className = `bp-dot ${stateDotClass(th)}`;
+      const rawState = th.status || th.state || "idle";
+      stateWord.textContent = rawState === "active" ? "working" : rawState;
+      pinLbl.textContent = th.pinned ? t("menu.unpin", "Unpin") : t("menu.pin", "Pin");
+      settleLbl.textContent = th.settled ? t("phone.unsettle", "Unsettle") : t("menu.settle", "Settle");
+      const extra = th as ThreadItem & { ctxPct?: number; contextPct?: number };
+      composer.setModelChip(th.chip || th.model || "default", th.provider, extra.ctxPct ?? extra.contextPct, th.chipResetAt);
+      composer.setMemory(th.memory);
+    } else {
+      composer.setModelChip("default");
+      composer.setMemory(null);
+    }
+  }
+
+  function closeSecondaryViewer(persist = true): void {
+    if (!secondaryRailKind) return;
+    secondaryRailKind = "";
+    secondaryViewerEl.classList.add("bp-hidden");
+    splitDividerEl.classList.add("bp-hidden");
+    secondaryViewerController?.close();
+    rail.setActive(activeRailKind, "");
+    syncRightArea();
+    if (persist) saveHostPaneState();
+  }
+
+  function closeViewer(notifyHub = true, persist = true): void {
+    railGen++;
+    if (secondaryRailKind) {
+      const promoted = secondaryRailKind;
+      const hostId = activeViewerThread();
+      closeSecondaryViewer(false);
+      if (hostId) {
+        openViewer(promoted, hostId, undefined, persist);
+        return;
+      }
+    }
+    activeRailKind = "";
+    viewerFullscreen = false;
+    rail.setActive("", "");
+    viewerEl.classList.add("bp-hidden");
+    viewerController?.close();
+    syncRightArea();
+    if (persist) saveHostPaneState();
+    const targetThread = activeViewerThread();
+    if (notifyHub && targetThread && hub.getState() === "connected") {
+      void hub.rpc("viewer.watch", { thread: targetThread, kind: "" }).catch(() => {});
+    }
+  }
+
+  function triggerRouteOpen(url: string, downloadName?: string): void {
+    const a = document.createElement("a");
+    a.href = url;
+    if (downloadName) a.download = downloadName;
+    else {
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+    }
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  function viewerKindForPath(path: string): string {
+    const ext = path.split(".").pop()?.toLowerCase() ?? "";
+    if (ext === "kicad_pcb" || ext === "pcbdoc") return "board";
+    if (ext === "kicad_sch" || ext === "schdoc") return "schematic";
+    if (["step", "stp", "glb", "sc", "solidcraft", "iges", "igs", "stl", "3mf", "obj"].includes(ext)) return "mech";
+    return "files";
+  }
+
+  async function handleMessageLink(href: string, project?: string): Promise<void> {
+    const directShare = parseShareRoute(href);
+    if (directShare) {
+      triggerRouteOpen(directShare);
+      return;
+    }
+    try {
+      const res = await hub.rpc<{
+        kind?: string;
+        thread?: string;
+        project?: string;
+        room?: string;
+        swarm?: boolean;
+        path?: string;
+        line?: number;
+        route?: string;
+        name?: string;
+        note?: string;
+      }>("link.resolve", {
+        url: href,
+        thread: selectedThreadId,
+        ...(project ? { project } : {}),
+      });
+      switch (res.kind) {
+        case "thread":
+          if (res.thread) void openThread(res.thread);
+          break;
+        case "project":
+          if (res.project) openProjectHome(res.project);
+          break;
+        case "room": {
+          const swarm = swarmOfRoomLink(res);
+          if (swarm) openSwarm(swarm);
+          else composer.showError(res.note || "That link does not open here.");
+          break;
+        }
+        case "share": {
+          const s = res.route ? parseShareRoute(res.route) : null;
+          if (s) triggerRouteOpen(s);
+          else composer.showError(res.note || "That link does not open here.");
+          break;
+        }
+        case "file": {
+          const targetThread = res.thread || selectedThreadId;
+          const relPath = res.path || "";
+          if (targetThread && relPath) {
+            openViewer(viewerKindForPath(relPath), targetThread, { path: relPath, line: res.line || 0 });
+          }
+          break;
+        }
+        case "download":
+          if (res.path) {
+            triggerRouteOpen(`/file?path=${encodeURIComponent(res.path)}`, res.name || undefined);
+          }
+          break;
+        default:
+          composer.showError(res.note || "That link does not open here.");
+          break;
+      }
+    } catch (e) {
+      composer.showError(e instanceof Error ? e.message : "Could not open link.");
+    }
+  }
+
+  function openViewer(
+    kind: string,
+    overrideThreadId?: string,
+    target?: { path?: string; line?: number },
+    persist = true
+  ): void {
+    const targetThread = overrideThreadId || activeViewerThread();
+    if (!targetThread) return;
+    if (popout.state()) {
+      // the whole viewer pane is in its own window: every page (rail, file link, palette) opens there, never inline too;
+      // Gerbers is shown under Board's button, so Board leaves it as it is
+      const st = popout.state()!;
+      const folded = railItems.some((it) => it.id === st.kind && it.under === kind);
+      if (!folded || target) popout.retarget(kind, targetThread, target, threadTitleOf(targetThread) || undefined);
+      popout.focus();
+      return;
+    }
+    railGen++;
+    if (kind === "board" || kind === "schematic" || kind === "3d") {
+      lastDesignKind = kind;
+    }
+    if (secondaryRailKind === kind) {
+      closeSecondaryViewer(false);
+    }
+    activeRailKind = kind;
+    rail.setActive(kind, secondaryRailKind);
+    viewerEl.classList.remove("bp-hidden");
+    syncRightArea();
+    if (persist) saveHostPaneState(targetThread);
+    if (!viewerController && typeof mountViewerPane === "function") {
+      viewerController = (mountViewerPane as ViewerMountFn)(viewerEl, {
+        hub,
+        getThreadId: () => activeViewerThread(),
+        closeViewer: () => closeViewer(true, true),
+        openLink: (href, project) => { void handleMessageLink(href, project); },
+        setViewerFullscreen: (on) => {
+          viewerFullscreen = resolveWebViewerFullscreen(viewerFullscreen, on, activeRailKind);
+          syncRightArea();
+        },
+        isViewerFullscreen: () => viewerFullscreen,
+        getSplitEntry: () => railLayoutEntry(railItems),
+        openStudio: path => openViewer("3d", undefined, { path }),
+        toggleSplit: path => {
+          if (!activeViewerThread()) return;
+          const kind = activeRailKind === "split" ? lastDesignKind : "split";
+          openViewer(kind, undefined, path && kind !== "schematic" ? {path} : undefined);
+        },
+        getHostThread: () => activeHostThreadInfo(),
+        onOpenThread: (id) => { void openThread(id); },
+        ...(popout.supported ? { popOut: (k: string, tg?: { path?: string }) => popOutViewer(k, tg, false) } : {}),
+      });
+    }
+    if (viewerController) {
+      // PR #1367 rule (3): direct destination open replaces active watch without a separate stop first.
+      viewerController.open(kind, targetThread, target);
+      viewerController.refreshHeader?.();
+      scheduleRailRefresh();
+    } else {
+      const box = document.createElement("div");
+      box.className = "bp-viewer-placeholder";
+      const head = document.createElement("div");
+      head.className = "bp-viewer-bar";
+      const lbl = document.createElement("span");
+      lbl.textContent = kind.toUpperCase();
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "icon";
+      closeBtn.textContent = "×";
+      closeBtn.addEventListener("click", () => closeViewer(true, true));
+      head.append(lbl, closeBtn);
+      const bodyMsg = document.createElement("div");
+      bodyMsg.className = "bp-dim bp-viewer-msg";
+      bodyMsg.textContent = `Viewer pane (${kind}).`;
+      box.append(head, bodyMsg);
+      viewerEl.replaceChildren(box);
+    }
+  }
+
+  function openSecondaryViewer(kind: string, overrideThreadId?: string, persist = true): void {
+    const targetThread = overrideThreadId || activeViewerThread();
+    if (!targetThread || !activeRailKind || kind === activeRailKind) return;
+    if (popout.state()) {
+      popout.retarget(kind, targetThread);
+      popout.focus();
+      return;
+    }
+    secondaryRailKind = kind;
+    rail.setActive(activeRailKind, secondaryRailKind);
+    secondaryViewerEl.classList.remove("bp-hidden");
+    splitDividerEl.classList.remove("bp-hidden");
+    syncRightArea();
+    if (persist) saveHostPaneState(targetThread);
+    if (!secondaryViewerController && typeof mountViewerPane === "function") {
+      secondaryViewerController = (mountViewerPane as ViewerMountFn)(secondaryViewerEl, {
+        hub,
+        getThreadId: () => activeViewerThread(),
+        closeViewer: () => closeSecondaryViewer(true),
+        openLink: (href, project) => { void handleMessageLink(href, project); },
+        getHostThread: () => activeHostThreadInfo(),
+        onOpenThread: (id) => { void openThread(id); },
+        ...(popout.supported ? { popOut: (k: string, tg?: { path?: string }) => popOutViewer(k, tg, true) } : {}),
+      });
+    }
+    if (secondaryViewerController) {
+      secondaryViewerController.open(kind, targetThread);
+      secondaryViewerController.refreshHeader?.();
+    }
+  }
+
+  let railRefreshTimer = 0;
+  function currentRailTarget(): string {
+    const resolved = resolveRailTarget({ homeProjectId, selectedSwarmId, selectedThreadId });
+    if (!resolved) return "";
+    if (resolved.kind === "project") return `@project:${resolved.id}`;
+    if (resolved.kind === "room") return `@room:${resolved.id}`;
+    return resolved.id;
+  }
+
+  function scheduleRailRefresh(): void {
+    const target = currentRailTarget();
+    if (!target || !hub.hasFeature("rail")) return;
+    if (railRefreshTimer) window.clearTimeout(railRefreshTimer);
+    const gen = threadGen;
+    railRefreshTimer = window.setTimeout(() => {
+      railRefreshTimer = 0;
+      const cur = currentRailTarget();
+      if (cur === target && gen === threadGen) {
+        void refreshRail(target, gen);
+      }
+    }, 80);
+  }
+
+  async function refreshRail(threadId: string, gen: number): Promise<void> {
+    if (!threadId || !hub.hasFeature("rail")) {
+      if (gen === threadGen) {
+        railItems = [];
+        rail.setItems([]);
+      }
+      return;
+    }
+    const rGen = ++railGen;
+    const isProject = threadId.startsWith("@project:");
+    const projectId = isProject ? threadId.slice(9) : "";
+    try {
+      const prefer = isProject ? projectHostThread.get(projectId) || "" : "";
+      const hasProjectRail = isProject && hub.hasFeature("rail.project");
+      const params = isProject
+        ? buildProjectRailParams(projectId, activeRailKind, prefer, hasProjectRail)
+        : threadId.startsWith("@room:")
+          ? { room: threadId.slice(6), page: activeRailKind }
+          : { thread: threadId, page: activeRailKind };
+      let res: {
+        rail?: RailEntry[] | null;
+        items?: RailEntry[];
+        has?: RailHas;
+        mode?: string;
+        host?: string;
+      };
+      try {
+        res = await hub.rpc("viewer.rail", params);
+      } catch (err) {
+        if (isProject && hasProjectRail) {
+          res = await hub.rpc("viewer.rail", { thread: `project-home-${projectId}`, page: activeRailKind });
+        } else {
+          throw err;
+        }
+      }
+      // PR #1367 rule (2): drop replies older than a newer thread or local rail selection.
+      if (gen !== threadGen || rGen !== railGen) return;
+      if (isProject && homeProjectId !== projectId) return;
+      // Swarm rooms share the active thread's rail rather than collapsing to tools-only.
+      if (res.mode === "swarm" && !Array.isArray(res.rail)) return;
+      if (isProject && typeof res.host === "string" && res.host) {
+        const prevHost = projectHostThread.get(projectId) || "";
+        projectHostThread.set(projectId, res.host);
+        if (!prevHost && !activeRailKind) {
+          restoreHostPaneState(res.host);
+        }
+      }
+      const items = Array.isArray(res.rail) ? res.rail : Array.isArray(res.items) ? res.items : [];
+      railItems = items;
+      rail.setItems(items);
+      viewerController?.refreshHeader?.();
+      secondaryViewerController?.refreshHeader?.();
+      // PR #1367 rule (1): reconcile open page against `has`, never against entry state.
+      if (res.has) {
+        viewerController?.reconcileHas?.(res.has);
+        secondaryViewerController?.reconcileHas?.(res.has);
+        if (popout.state()?.thread === activeViewerThread()) popout.reconcileHas(res.has);
+        if (secondaryRailKind && !hasForKind(res.has, secondaryRailKind)) {
+          closeSecondaryViewer(true);
+        }
+        if (activeRailKind && !hasForKind(res.has, activeRailKind)) {
+          closeViewer(true, true);
+        }
+      }
+    } catch {
+      if (gen === threadGen && rGen === railGen) {
+        railItems = [];
+        rail.setItems([]);
+      }
+    }
+  }
+
+  function firstSectionThreadId(list: SidebarSection[]): string {
+    for (const sec of list) {
+      if (sec.kind === "threads") {
+        for (const r of sec.rows as SectionThreadRow[]) {
+          if (!r.off && (r.nav || r.id) && !(r.nav || "").startsWith("@room:")) return r.nav || r.id;
+        }
+      } else if (sec.kind === "projects") {
+        for (const p of sec.rows as SectionProjectRow[]) {
+          for (const th of p.threads ?? []) {
+            if (!th.off && (th.nav || th.id) && !(th.nav || "").startsWith("@room:")) return th.nav || th.id;
+          }
+        }
+      }
+    }
+    return "";
+  }
+
+  function hasSectionThreadId(list: SidebarSection[], id: string): boolean {
+    for (const sec of list) {
+      if (sec.kind === "threads") {
+        if ((sec.rows as SectionThreadRow[]).some((r) => (r.nav || r.id) === id)) return true;
+      } else if (sec.kind === "projects") {
+        for (const p of sec.rows as SectionProjectRow[]) {
+          if ((p.threads ?? []).some((th) => (th.nav || th.id) === id)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function persistSidebarCache(): void {
+    try {
+      saveSidebarCache(window.localStorage, {
+        hostName: hostDisplayName || undefined,
+        machines: machineList,
+        sections,
+        projects,
+        threads,
+        bots,
+        rooms,
+        shellHashes,
+        openSectionFolds: Array.from(openSectionFolds),
+      });
+    } catch { /* ignore */ }
+  }
+
+  function syncProjectsFromSections(list: SidebarSection[]): void {
+    const out: ProjectItem[] = [];
+    for (const sec of list) {
+      if (sec.kind !== "projects" && sec.kind !== "waiting") continue;
+      for (const p of sec.rows as SectionProjectRow[]) {
+        if (sec.kind === "waiting" && p.kind !== "project" && !p.key) continue;
+        out.push({ id: p.id, title: p.title, css: p.css, color: p.color });
+      }
+    }
+    if (out.length === 0) return;
+    // one machine picked: the sections name only its projects, and the rest are still there (a thread open in one keeps its title)
+    const named = new Set(out.map((p) => p.id));
+    projects = machinePick ? [...out, ...projects.filter((p) => !named.has(p.id))] : out;
+  }
+
+  /** The machine whose work the sidebar shows ("" every one), as this browser last picked it. */
+  let machinePick = loadMachinePick();
+  let machineList: unknown = null;
+  /** The switcher's chips as the hub sent them with the sections. A picked machine that is not linked any more is every machine again. */
+  function setMachineList(raw: unknown): void {
+    machineList = raw;
+    sidebar.setMachines(raw);
+    if (machinePick && !machineChips(raw).some((m) => m.on && m.value === machinePick)) { machinePick = ""; saveMachinePick(""); }
+  }
+
+  let sidebarFilterQuery = "";
+  let sidebarFilterTimer: number | null = null;
+
+  async function refreshSections(): Promise<boolean> {
+    if (!hub.hasFeature("sections")) return false;
+    const gen = ++sectionsGen;
+    try {
+      const reqQuery = sidebarFilterQuery;
+      const pick = machinePick;
+      const res = await hub.rpc<{ sections?: SidebarSection[]; tabs?: SideTab[]; machines?: unknown }>("sidebar.sections", {
+        open: Array.from(openSectionFolds),
+        ...(reqQuery ? { query: reqQuery } : {}),
+        ...(pick ? { machine: pick } : {}),
+      });
+      if (gen !== sectionsGen) return true;
+      setMachineList(res.machines);
+      const list = Array.isArray(res.sections) ? res.sections : [];
+      const tabs = Array.isArray(res.tabs) ? res.tabs : null;
+      sections = list;
+      notifySound.onSections(list);
+      syncProjectsFromSections(list);
+      sidebar.setData(projects, threads, bots, rooms);
+      sidebar.setSections(list, bots, rooms, tabs, reqQuery);
+      persistSidebarCache();
+      updateHeader();
+      if (homeProjectId) void loadHomeThreads(homeProjectId, homeGen);
+      if (selectedSwarmId) void swarmView.refresh(true);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function scheduleSectionsRefresh(): void {
+    if (!hub.hasFeature("sections")) return;
+    if (sectionsRefreshTimer !== null) window.clearTimeout(sectionsRefreshTimer);
+    sectionsRefreshTimer = window.setTimeout(() => {
+      sectionsRefreshTimer = null;
+      void refreshSections();
+      void focusView.refresh();
+    }, 150);
+  }
+
+  let workspaceLoaded = false;
+  let workspaceTimedOut = false;
+  let workspaceTimer: number | undefined;
+  function waitForWorkspace(timeout: number): void {
+    workspaceLoaded = false;
+    workspaceTimedOut = false;
+    window.clearTimeout(workspaceTimer);
+    workspaceTimer = window.setTimeout(() => {
+      if (workspaceLoaded) return;
+      workspaceTimedOut = true;
+      renderConnStatus(hub.getState());
+    }, timeout);
+  }
+
+  let connection = 0;
+
+  async function loadLists(): Promise<void> {
+    const epoch = connection;
+    threadSubId = null;
+
+    const botsPromise = hub.hasFeature("bots")
+      ? hub.rpc<{ bots?: BotItem[]; rooms?: RoomItem[] }>("bots.list", {}).catch(() => null)
+      : Promise.resolve(null);
+
+    if (hub.hasFeature("shell")) {
+      const have: Record<string, string> = {};
+      for (const [k, v] of Object.entries(shellHashes)) {
+        if ((k === "@sections" && (!sections || sections.length === 0)) || (k.startsWith("p:") && projects.length === 0)) continue;
+        have[k] = v;
+      }
+      const [bRes, sRes] = await Promise.all([
+        botsPromise,
+        hub.rpc<{
+          projects?: ProjectItem[];
+          threads?: ThreadItem[];
+          sections?: SidebarSection[] | { sections?: SidebarSection[]; tabs?: SideTab[]; machines?: unknown };
+          tabs?: SideTab[];
+          removed?: string[];
+          h?: Record<string, string>;
+          sub?: SubId;
+        }>("shell.sync", { have, settled: 25, open: Array.from(openSectionFolds), ...(machinePick ? { machine: machinePick } : {}) }),
+      ]);
+      if (bRes) {
+        bots = bRes.bots ?? [];
+        rooms = bRes.rooms ?? [];
+      }
+      const removed = new Set(sRes.removed ?? []);
+      const updatedPids = new Set((sRes.projects ?? []).map((p) => p.id));
+      if (removed.size > 0 || updatedPids.size > 0) {
+        projects = [
+          ...projects.filter((p) => !removed.has(p.id) && !updatedPids.has(p.id)),
+          ...(sRes.projects ?? []),
+        ];
+        threads = [
+          ...threads.filter((t) => !removed.has(t.project) && !updatedPids.has(t.project)),
+          ...(sRes.threads ?? []),
+        ];
+      } else if (Array.isArray(sRes.threads) && sRes.threads.length > 0) {
+        const byId = new Map(threads.map((t) => [t.id, t]));
+        for (const t of sRes.threads) byId.set(t.id, t);
+        threads = Array.from(byId.values());
+      }
+      let tabs: SideTab[] | null | undefined = Array.isArray(sRes.tabs) ? sRes.tabs : undefined;
+      if (sRes.sections !== undefined) {
+        const list = Array.isArray(sRes.sections)
+          ? sRes.sections
+          : Array.isArray(sRes.sections?.sections)
+            ? sRes.sections.sections
+            : null;
+        if (!Array.isArray(sRes.sections) && Array.isArray(sRes.sections?.tabs)) {
+          tabs = sRes.sections.tabs;
+        }
+        if (!Array.isArray(sRes.sections)) setMachineList(sRes.sections?.machines);
+        if (list) {
+          sections = list;
+          notifySound.onSections(list);
+          syncProjectsFromSections(list);
+        }
+      }
+      if (sRes.h) shellHashes = sRes.h;
+      sidebar.setData(projects, threads, bots, rooms);
+      sidebar.setSections(sections, bots, rooms, tabs);
+      persistSidebarCache();
+    } else if (hub.hasFeature("sections")) {
+      const [bRes, secRes, tRes] = await Promise.all([
+        botsPromise,
+        hub.rpc<{ sections?: SidebarSection[]; tabs?: SideTab[]; machines?: unknown }>("sidebar.sections", {
+          open: Array.from(openSectionFolds),
+          ...(machinePick ? { machine: machinePick } : {}),
+        }).catch(() => null),
+        hub.rpc<{ threads?: ThreadItem[] }>("threads.list", { limit: 200, archived: false }).catch(() => ({ threads: [] })),
+      ]);
+      if (bRes) {
+        bots = bRes.bots ?? [];
+        rooms = bRes.rooms ?? [];
+      }
+      threads = tRes.threads ?? [];
+      if (secRes && Array.isArray(secRes.sections)) {
+        let list = secRes.sections;
+        setMachineList(secRes.machines);
+        let tabs: SideTab[] | null = Array.isArray(secRes.tabs) ? secRes.tabs : null;
+        // If all open project sections are empty but a folded section (e.g. Quiet) has projects,
+        // expand it once so the user isn't left with a blank sidebar.
+        const hasVisibleProj = list.some((s) => s.kind === "projects" && s.rows.length > 0);
+        if (!hasVisibleProj) {
+          const folded = list.find((s) => s.kind === "projects" && s.fold && s.toggle && (s.count ?? 0) > 0);
+          if (folded?.toggle && !openSectionFolds.has(folded.toggle)) {
+            openSectionFolds.add(folded.toggle);
+            const reopened = await hub.rpc<{ sections?: SidebarSection[]; tabs?: SideTab[] }>("sidebar.sections", {
+              open: Array.from(openSectionFolds),
+              ...(machinePick ? { machine: machinePick } : {}),
+            }).catch(() => null);
+            if (reopened && Array.isArray(reopened.sections)) {
+              list = reopened.sections;
+              if (Array.isArray(reopened.tabs)) tabs = reopened.tabs;
+            }
+          }
+        }
+        sections = list;
+        syncProjectsFromSections(list);
+        sidebar.setData(projects, threads, bots, rooms);
+        sidebar.setSections(list, bots, rooms, tabs);
+      } else {
+        sections = null;
+        const pRes = await hub.rpc<{ projects?: ProjectItem[] }>("projects.list", { limit: 100 });
+        projects = pRes.projects ?? [];
+        sidebar.setSections(null, bots, rooms);
+        sidebar.setData(projects, threads, bots, rooms);
+      }
+      persistSidebarCache();
+      await hub.rpc("subscribe", { topic: "lists" }).catch(() => {});
+    } else {
+      sections = null;
+      const [bRes, pRes, tRes] = await Promise.all([
+        botsPromise,
+        hub.rpc<{ projects?: ProjectItem[] }>("projects.list", { limit: 100 }),
+        hub.rpc<{ threads?: ThreadItem[] }>("threads.list", { limit: 200, archived: false }),
+      ]);
+      if (bRes) {
+        bots = bRes.bots ?? [];
+        rooms = bRes.rooms ?? [];
+      }
+      projects = pRes.projects ?? [];
+      threads = tRes.threads ?? [];
+      sidebar.setSections(null, bots, rooms);
+      sidebar.setData(projects, threads, bots, rooms);
+      persistSidebarCache();
+      await hub.rpc("subscribe", { topic: "lists" }).catch(() => {});
+    }
+
+    if (connection !== epoch || hub.getState() !== "connected" || hub.restarting) return;
+    workspaceLoaded = true;
+    window.clearTimeout(workspaceTimer);
+    renderConnStatus(hub.getState());
+    let targetId = selectedThreadId;
+    if (!targetId) {
+      let saved = "";
+      try { saved = localStorage.getItem("bp.lastThread") || ""; } catch { /* ignore */ }
+      if (saved && ((sections && hasSectionThreadId(sections, saved)) || threads.some((x) => x.id === saved))) {
+        targetId = saved;
+      } else if (sections) {
+        targetId = firstSectionThreadId(sections);
+      }
+      if (!targetId) {
+        const candidate =
+          threads.find((x) => !x.archived && !x.swarm && !x.settled) ??
+          threads.find((x) => !x.archived && !x.swarm);
+        targetId = candidate?.id ?? "";
+      }
+    }
+
+    if (targetId && ((sections && hasSectionThreadId(sections, targetId)) || threads.some((x) => x.id === targetId))) {
+      // a reconnect while a project's home is on show: the thread under it is opened again, the home stays
+      await openThread(targetId, homeProjectId !== "");
+    } else {
+      selectedThreadId = ""; void sandboxBadge.refresh();
+      workStrip.set("", null);
+      subView.moved("");
+      queueStrip.set("", null);
+      railItems = [];
+      rail.setItems([]);
+      composer.setState(false, false);
+      updateHeader();
+    }
+    // still on show (nothing else was opened meanwhile): what it says is read again
+    if (homeProjectId) openProjectHome(homeProjectId);
+    if (selectedSwarmId) swarmView.open(selectedSwarmId);
+  }
+
+  function preDispatchForTasks(
+    tasks: import("./bot-tasks").TaskRowView[],
+  ): import("./bot-tasks").PreDispatchView | null {
+    const reserved = tasks.find((row) => row.state === "reserved" && row.machine?.name);
+    if (!reserved?.machine?.name) return null;
+    const argProj = reserved.title_args?.find((a) => a.k === "project")?.v;
+    const projectName = (typeof argProj === "string" && argProj) || projects[0]?.title || "";
+    if (!projectName) return null;
+    return {
+      label_key: "task.predispatch.no.revision",
+      args: [
+        { k: "machine", v: reserved.machine.name },
+        { k: "project", v: projectName },
+      ],
+      machine: reserved.machine,
+      revision: reserved.revision,
+    };
+  }
+
+  async function openThread(threadId: string, keepHome = false): Promise<void> {
+    if (!keepHome) closeProjectHome();
+    closeSwarm();
+    const matchedBot = bots.find((b) => b.thread === threadId);
+    if (matchedBot) {
+      void hub
+        .rpc<{ tasks?: import("./bot-tasks").TaskRowView[] }>("bot.tasks.get", { bot_id: matchedBot.id })
+        .then((res) => {
+          const tasks = res.tasks ?? [];
+          if (selectedThreadId === threadId) chat.setBotTasks(tasks, preDispatchForTasks(tasks));
+        })
+        .catch(() => {});
+    } else {
+      chat.setBotTasks([]);
+    }
+    if (selectedThreadId && selectedThreadId !== threadId) {
+      voice.cancel();
+      // After a history fetch keep the exact original page for instant paint.
+      // Mixing the older cursor with that page's hashes would skip intervening rows.
+      const held = seenOlderCursors.size === 0 ? chat.getEntries() : [];
+      if (held.length > 0) {
+        const prev = threadCache.get(selectedThreadId);
+        threadCache.set(selectedThreadId, {
+          entries: held,
+          ids: prev?.ids ?? held.map((e) => e.id),
+          olderCursor,
+          review: prev?.review ?? null,
+          unanswered: prev?.unanswered ?? null,
+          rail: prev?.rail ?? railItems,
+          hashes: prev?.hashes ?? {},
+          work: prev?.work ?? null,
+        });
+      }
+      threadCache.leave();
+    }
+
+    const gen = ++threadGen;
+    railGen++;
+    startReply(null);
+    const prevSub = threadSubId;
+    threadSubId = null;
+    if (prevSub !== null) {
+      void hub.rpc("unsubscribe", { sub: prevSub }).catch(() => {});
+    }
+
+    const otherThread = selectedThreadId !== threadId;
+    const prevThreadId = selectedThreadId;
+    selectedThreadId = threadId;
+    if (otherThread) void sandboxBadge.refresh();
+    if (otherThread) {
+      const next = draftStore.switchThread(prevThreadId, threadId, composer.getDraft(), composer.getAttachments());
+      composer.setDraft(next.text, false, false);
+      composer.setAttachments(next.attachments);
+      composer.dismissPopup();
+      composer.resetSkillPills();
+    }
+    composer.closeModelPicker();
+    const cached = threadCache.get(threadId);
+    olderCursor = cached?.olderCursor ?? null;
+    olderInFlightCursor = null;
+    seenOlderCursors.clear();
+    try { localStorage.setItem("bp.lastThread", threadId); } catch { /* ignore */ }
+    sidebar.setSelected(threadId);
+    sidebarEl.classList.remove("bp-sidebar-open");
+    updateHeader();
+
+    let th = threads.find((x) => x.id === threadId) ?? null;
+    if (!keepHome && th?.project) {
+      projectHostThread.set(rawProjectId(th.project), threadId);
+    }
+    if (!keepHome) {
+      restoreHostPaneState(threadId);
+    }
+    workStrip.set(threadId, cached?.work ?? null);
+    subView.moved(threadId);
+    queueStrip.set(threadId, null);
+    void refreshQueue(threadId);
+    if (cached) {
+      outbox.ackSeen(threadId, cached.entries);
+      const merged = [...cached.entries, ...outbox.bubbleEntries(threadId, isOutboxOnline(), cached.entries)];
+      chat.setThread(th, merged, Boolean(cached.olderCursor), cached.review, cached.unanswered);
+      railItems = cached.rail;
+      rail.setItems(cached.rail);
+    } else {
+      chat.setLoading(th);
+      railItems = [];
+      rail.setItems([]);
+    }
+    composer.setState(true, th?.state === "working");
+
+    if (hub.hasFeature("open")) {
+      const have: Record<string, string> = {};
+      if (cached) {
+        for (const [k, v] of Object.entries(cached.hashes)) have[k] = v;
+        for (const e of cached.entries) {
+          if (e.h) have[e.id] = e.h;
+        }
+      }
+      let res: {
+        sub?: SubId;
+        thread?: ThreadItem;
+        ids?: string[];
+        entries?: EntryItem[];
+        next?: string | null;
+        unanswered?: UnansweredNotice | null;
+        rail?: { rail?: RailEntry[]; items?: RailEntry[]; has?: RailHas } | RailEntry[];
+        work?: unknown;
+        h?: Record<string, string>;
+      };
+      try {
+        res = await hub.rpc("thread.open", { thread: threadId, limit: 40, have });
+      } catch (e) {
+        if (gen === threadGen) {
+          const msg = e instanceof Error && e.message ? e.message : "Could not load messages.";
+          chat.setError(th, msg, () => { void openThread(threadId); });
+        }
+        return;
+      }
+      if (gen !== threadGen) {
+        if (res.sub !== undefined && res.sub !== null) {
+          void hub.rpc("unsubscribe", { sub: res.sub }).catch(() => {});
+        }
+        return;
+      }
+      threadSubId = res.sub ?? null;
+      if (res.thread) {
+        th = res.thread;
+        const idx = threads.findIndex((x) => x.id === res.thread!.id);
+        if (idx >= 0) threads[idx] = res.thread;
+        else threads.unshift(res.thread);
+        updateHeader();
+        composer.setState(true, th.state === "working");
+      }
+      if ("next" in res) olderCursor = res.next ?? null;
+
+      const byId = new Map<string, EntryItem>();
+      if (cached) {
+        for (const e of cached.entries) byId.set(e.id, e);
+      }
+      for (const e of res.entries ?? []) byId.set(e.id, e);
+      const ids = res.ids ?? cached?.ids ?? (res.entries ?? []).map((e) => e.id);
+      const entries = ids.map((id) => byId.get(id)).filter((e): e is EntryItem => Boolean(e));
+
+      let nextRail = cached?.rail ?? [];
+      if (res.rail !== undefined) {
+        if (Array.isArray(res.rail)) {
+          nextRail = res.rail;
+        } else {
+          nextRail = Array.isArray(res.rail?.rail)
+            ? res.rail.rail
+            : Array.isArray(res.rail?.items)
+              ? res.rail.items
+              : [];
+          if (res.rail?.has) {
+            viewerController?.reconcileHas?.(res.rail.has);
+            if (popout.state()?.thread === threadId) popout.reconcileHas(res.rail.has);
+            if (activeRailKind && !hasForKind(res.rail.has, activeRailKind)) {
+              closeViewer(true);
+            }
+          }
+        }
+      }
+      railItems = nextRail;
+      rail.setItems(nextRail);
+      viewerController?.refreshHeader?.();
+
+      const review: ReviewBar | null = cached?.review ?? null;
+      const unanswered = "unanswered" in res ? (res.unanswered ?? null) : (cached?.unanswered ?? null);
+      const hashes = res.h ?? cached?.hashes ?? {};
+      // sent only when it differs from what this tab holds (its hash is among `hashes`)
+      const work = "work" in res ? parseWork(res.work) : (cached?.work ?? null);
+      outbox.ackSeen(threadId, entries);
+      threadCache.set(threadId, { entries, ids, olderCursor, review, unanswered, rail: nextRail, hashes, work });
+      chat.setThread(th, [...entries, ...outbox.bubbleEntries(threadId, isOutboxOnline(), entries)], Boolean(olderCursor), review, unanswered);
+      workStrip.set(threadId, work);
+
+      if (hub.hasFeature("reviewmode")) {
+        void hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: threadId }).then((r) => {
+          if (gen !== threadGen) return;
+          const nextReview = r.review ?? null;
+          const cur = threadCache.get(threadId);
+          if (cur) cur.review = nextReview;
+          chat.setReview(nextReview);
+        }).catch(() => {});
+      }
+      void watchMgmtForThread(threadId, gen);
+      if (!keepHome) {
+        viewerController?.refreshHeader?.();
+        secondaryViewerController?.refreshHeader?.();
+      }
+      return;
+    }
+
+    let res: {
+      thread?: ThreadItem;
+      entries?: EntryItem[];
+      next?: string | null;
+      unanswered?: UnansweredNotice | null;
+      budget?: unknown;
+      quota?: unknown;
+      tokChip?: string;
+    };
+    composer.closeUsagePopover();
+    composer.setPauseNotices(null, null);
+    try {
+      res = await hub.rpc("thread.entries", { thread: threadId, limit: 40 });
+    } catch (e) {
+      if (gen === threadGen) {
+        const msg = e instanceof Error && e.message ? e.message : "Could not load messages.";
+        chat.setError(th, msg, () => { void openThread(threadId); });
+      }
+      return;
+    }
+    if (gen !== threadGen) return;
+    if (res.thread) {
+      const idx = threads.findIndex((x) => x.id === res.thread!.id);
+      if (idx >= 0) threads[idx] = res.thread;
+      else threads.unshift(res.thread);
+      updateHeader();
+    }
+    const extraMeta = (res.thread ?? th) as (ThreadItem & { ctxPct?: number; contextPct?: number }) | null;
+    composer.setUsageChip(res.tokChip, extraMeta?.ctxPct ?? extraMeta?.contextPct);
+    composer.setPauseNotices(res.budget ?? null, res.quota ?? null);
+    olderCursor = res.next ?? null;
+
+    const review: ReviewBar | null = cached?.review ?? null;
+    const entries = res.entries ?? [];
+    outbox.ackSeen(threadId, entries);
+    const unanswered = res.unanswered ?? null;
+    threadCache.set(threadId, {
+      entries,
+      ids: entries.map((e) => e.id),
+      olderCursor,
+      review,
+      unanswered,
+      rail: cached?.rail ?? [],
+      hashes: cached?.hashes ?? {},
+    });
+    chat.setThread(th, [...entries, ...outbox.bubbleEntries(threadId, isOutboxOnline(), entries)], Boolean(olderCursor), review, unanswered);
+
+    if (hub.hasFeature("reviewmode")) {
+      void hub.rpc<{ review?: ReviewBar | null }>("thread.review", { thread: threadId }).then((r) => {
+        if (gen !== threadGen) return;
+        const nextReview = r.review ?? null;
+        const cur = threadCache.get(threadId);
+        if (cur) cur.review = nextReview;
+        chat.setReview(nextReview);
+      }).catch(() => {});
+    }
+
+    try {
+      const sub = await hub.rpc<{ sub?: SubId }>("subscribe", { topic: "thread", thread: threadId });
+      const subVal = sub.sub ?? null;
+      if (subVal !== null) {
+        if (gen !== threadGen) {
+          void hub.rpc("unsubscribe", { sub: subVal }).catch(() => {});
+          return;
+        }
+        threadSubId = subVal;
+      }
+    } catch { /* ignore */ }
+    if (gen !== threadGen) return;
+
+    if (!keepHome) void refreshRail(threadId, gen);
+    void watchMgmtForThread(threadId, gen);
+    if (!keepHome) {
+      viewerController?.refreshHeader?.();
+      secondaryViewerController?.refreshHeader?.();
+    }
+  }
+
+  async function watchMgmtForThread(threadId: string, gen: number): Promise<void> {
+    if (!threadId || !hub.hasFeature("mgmt")) {
+      if (gen === threadGen) mgmt.clear();
+      return;
+    }
+    const th = threads.find((x) => x.id === threadId);
+    let projectPath = th?.project ? (projects.find((p) => p.id === th.project)?.root ?? "") : "";
+    if (!projectPath && hub.hasFeature("viewers")) {
+      try {
+        const files = await hub.rpc<{ root?: string; pcb?: string; sch?: string }>("viewer.files", { thread: threadId });
+        if (gen !== threadGen) return;
+        projectPath = files.pcb || files.sch || files.root || "";
+      } catch { /* ignore */ }
+    }
+    if (gen !== threadGen) return;
+    if (projectPath) await mgmt.watchProject(projectPath);
+    else mgmt.clear();
+  }
+
+  /** Go to a message (a reply's quote or strip): older pages are read until it is loaded (at most 25), for this thread only. */
+  async function goToEntry(id: string): Promise<void> {
+    const gen = threadGen;
+    for (let i = 0; i < 25 && gen === threadGen; i++) {
+      if (chat.goTo(id)) return;
+      if (!olderCursor) return;
+      const before = olderCursor;
+      await loadOlderEntries();
+      if (olderCursor === before) return; // nothing more came
+    }
+  }
+
+  async function loadOlderEntries(): Promise<void> {
+    if (!selectedThreadId || !olderCursor) {
+      chat.clearLoadingOlder();
+      return;
+    }
+    const gen = threadGen;
+    const threadId = selectedThreadId;
+    const cursor = olderCursor;
+    if (olderInFlightCursor === cursor) return;
+    if (seenOlderCursors.has(cursor)) {
+      olderCursor = null;
+      chat.setNoMoreOlder();
+      return;
+    }
+    olderInFlightCursor = cursor;
+    try {
+      const res = await hub.rpc<{ entries?: EntryItem[]; next?: string | null }>("thread.entries", {
+        thread: threadId,
+        limit: 40,
+        before: cursor,
+      });
+      if (gen !== threadGen || selectedThreadId !== threadId) return;
+      seenOlderCursors.add(cursor);
+      const next = res.next ?? null;
+      olderCursor = next && next !== cursor && !seenOlderCursors.has(next) ? next : null;
+      chat.prependEntries(res.entries ?? [], Boolean(olderCursor));
+      // ChatView owns the growing scrollback. Keep the original open page's
+      // hashes, ids and cursor together until the thread is left.
+    } catch {
+      if (gen === threadGen && selectedThreadId === threadId) {
+        chat.setOlderError("Could not load earlier messages");
+      }
+    } finally {
+      if (olderInFlightCursor === cursor) olderInFlightCursor = null;
+    }
+  }
+
+  async function createThread(projectId: string): Promise<void> {
+    try {
+      const res = await hub.rpc<{ thread?: ThreadItem }>("thread.create", { project: projectId });
+      if (res.thread) {
+        threads = [res.thread, ...threads.filter((x) => x.id !== res.thread!.id)];
+        sidebar.setData(projects, threads, bots, rooms);
+        void refreshSections();
+      void focusView.refresh();
+        await openThread(res.thread.id);
+        composer.focus();
+      }
+    } catch (e) {
+      showSendError(e, "Could not create thread");
+    }
+  }
+
+  /** Reply on a message (feature `reply`): the message the composer's strip answers, for the selected thread only. */
+  let replying: { id: string; text: string; role: "user" | "assistant" } | null = null;
+  function replyLine(t0: string): string {
+    return (t0.split("\n").map((l) => l.trim()).find((l) => l.length > 0) ?? "").slice(0, 200);
+  }
+  function startReply(r: { id: string; text: string; role: "user" | "assistant" } | null): void {
+    replying = r;
+    composer.setReply(
+      r ? { who: r.role === "user" ? t("secret.you", "You") : t("model.col.agent", "Agent"), line: replyLine(r.text) } : null,
+      () => { if (replying) void goToEntry(replying.id); },
+      () => startReply(null),
+    );
+  }
+
+  async function uploadAttachedFile(threadId: string, file: File, shown?: string): Promise<{ name: string; path: string }> {
+    const key = Math.random().toString(16).slice(2, 10);
+    // the composer's chip name (an unnamed pasted file has one of its own, e.g. document-1.pdf): the hub's chip and its kind come from it
+    const name = shown || file.name || "video.mp4";
+    const url = `/attach?thread=${encodeURIComponent(threadId)}&key=${encodeURIComponent(key)}&name=${encodeURIComponent(name)}`;
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    const j = await resp.json().catch(() => ({})) as { attached?: string; text?: string };
+    if (!resp.ok || !j.attached) {
+      throw new Error(j.text || "Upload failed");
+    }
+    return { name, path: j.attached };
+  }
+
+  const outbox = new WebOutbox(typeof window !== "undefined" ? window.localStorage : null);
+  let outboxFlushing = false;
+
+  function isOutboxOnline(): boolean {
+    return hub.getState() === "connected" && !hub.restarting;
+  }
+
+  function syncOutboxBubbles(threadId: string | null, scrollToBottom = false): void {
+    if (!threadId || threadId !== selectedThreadId) return;
+    const cached = threadCache.get(threadId)?.entries ?? [];
+    chat.syncLocalEntries(outbox.bubbleEntries(threadId, isOutboxOnline(), cached), scrollToBottom);
+  }
+
+  async function flushOutbox(): Promise<void> {
+    if (outboxFlushing) return;
+    outboxFlushing = true;
+    try {
+      while (isOutboxOnline()) {
+        const it = outbox.next();
+        if (!it) break;
+        outbox.markInFlight(it.clientId);
+        syncOutboxBubbles(it.thread);
+        try {
+          const params: Record<string, unknown> = {
+            thread: it.thread,
+            text: it.text,
+            clientId: it.clientId,
+          };
+          if (it.replyTo) params.replyTo = { id: it.replyTo.id, text: it.replyTo.text };
+          const res = await hub.rpc<{ entry?: EntryItem }>("message.send", params);
+          outbox.ack(it.clientId);
+          void refreshQueue(it.thread);
+          if (selectedThreadId === it.thread) {
+            if (res.entry) chat.upsertEntry(res.entry);
+            syncOutboxBubbles(it.thread);
+          }
+        } catch (e) {
+          if (isTransientSendError(e)) {
+            outbox.clearInFlight(it.clientId);
+            syncOutboxBubbles(it.thread);
+            break;
+          }
+          const why = e instanceof Error && e.message ? e.message : "Failed to send message";
+          outbox.fail(it.clientId, why);
+          syncOutboxBubbles(it.thread);
+        }
+      }
+    } finally {
+      outboxFlushing = false;
+    }
+  }
+
+  async function sendMessage(
+    text: string,
+    attachments: SendImageAttachment[] = [],
+    videos: SendVideoAttachment[] = [],
+  ): Promise<void> {
+    await dispatchSendMessage(
+      {
+        getSelectedThreadId: () => selectedThreadId,
+        getThreadGen: () => threadGen,
+        getReplying: () => replying,
+        setReplying: (r) => startReply(r),
+        hasReplyFeature: () => hub.hasFeature("reply"),
+        makeClientId,
+        replyLine,
+        queuePlainText: (item) => {
+          outbox.push(item);
+          syncOutboxBubbles(item.thread, true);
+          void flushOutbox();
+        },
+        upsertEntry: (entry) => chat.upsertEntry(entry),
+        removeEntry: (id) => chat.removeEntry(id),
+        uploadAttachedFile,
+        rpc: (method, params) => hub.rpc(method, params),
+        refreshQueue: (threadId) => { void refreshQueue(threadId); },
+        composer,
+        showSendError,
+      },
+      text,
+      attachments,
+      videos,
+    );
+  }
+
+  async function runSlashCommand(text: string): Promise<void> {
+    if (!selectedThreadId) return;
+    const gen = threadGen;
+    const threadId = selectedThreadId;
+    const refused = (error: unknown) => {
+      if (selectedThreadId === threadId) {
+        composer.restoreDraftIfEmpty(text);
+        showSendError(error, "Command refused");
+      } else if (!draftStore.get(threadId) && !draftStore.getAttachments(threadId).length) {
+        draftStore.set(threadId, text);
+      }
+    };
+    type CommandResult = { kind?: string; thread?: string; q?: string; a?: string; text?: string; repo?: string;
+      error?: string; errorCode?: string; machine?: string; note?: string; unsent?: string };
+    let res: CommandResult;
+    try {
+      res = await hub.rpc<CommandResult>("composer.run", { thread: threadId, text });
+    } catch (e) {
+      refused(e);
+      return;
+    }
+    if (res.error) {
+      refused(new HubRpcError(res.error, { code: res.errorCode, machine: res.machine }));
+      return;
+    }
+    if (res.thread && res.unsent && !draftStore.get(res.thread)) draftStore.set(res.thread, res.unsent);
+    if (gen !== threadGen || selectedThreadId !== threadId) return;
+    if (res.kind === "btw" && typeof res.a === "string") {
+      chat.showBtw(res.q ?? "", res.a);
+    } else if (res.kind === "edit" && typeof res.text === "string") {
+      composer.setDraft(res.text);
+    } else if (res.kind === "made" && res.thread) {
+      // Navigation failure must never put a successful launch back into the source draft.
+      try {
+        await openThread(res.thread);
+        if (res.note && selectedThreadId === res.thread) composer.showError(res.note);
+      } catch (e) {
+        showSendError(e, "Could not open the new thread");
+      }
+    } else if (res.kind === "project") {
+      addProject.open({ mode: "folder" });
+    } else if (res.kind === "clone") {
+      addProject.open({ mode: "clone", repo: res.repo ?? "", text: res.text ?? "" });
+    }
+  }
+
+  async function runThreadAct(threadId: string, action: string): Promise<void> {
+    try {
+      const res = await hub.rpc<{ thread?: ThreadItem }>("thread.act", { thread: threadId, action });
+      if (res.thread) {
+        threads = threads.map((x) => (x.id === res.thread!.id ? res.thread! : x));
+        sidebar.setData(projects, threads, bots, rooms);
+        if (res.thread.id === selectedThreadId) {
+          chat.updateThreadMeta(res.thread);
+          updateHeader();
+        }
+      }
+      void refreshSections();
+      void focusView.refresh();
+    } catch (e) {
+      composer.showError(e instanceof Error ? e.message : `Action "${action}" not allowed`);
+    }
+  }
+
+  // While the hub is away after it said it was restarting: its words, for 5 minutes at most (then the usual Reconnecting…)
+  function restartWords(r: { reason: string; build: string; text: string; at: number } | null, now: number): string {
+    if (!r || !r.text || now - r.at >= 300_000) return "";
+    const short = r.build.split("-").pop() ?? "";
+    if (r.reason === "build" && short) return t("hub.restarting.build", r.text, { build: short });
+    if (r.reason === "stop") return t("hub.stopped", r.text);
+    return t("hub.restarting", r.text);
+  }
+
+  function renderConnStatus(state: ReturnType<HubClient["getState"]>): void {
+    const restart = restartWords(hub.restarting, Date.now());
+    const phase = workspacePhase(state, workspaceLoaded, restart, workspaceTimedOut);
+    const text = phase === "starting" ? t("gpui.startup.title", "Starting Backplane…")
+      : phase === "restarting" ? restart
+      : phase === "revoked" ? t("gpui.acct.sign.in.expired", "Sign-in expired")
+      : phase === "unavailable" ? t("gpui.the.hub.is.not.answering", "The hub is not answering") : "";
+    sidebar.setWorkspaceStatus(phase === "starting" ? t("gpui.startup.workspace", "Loading projects and conversations…") : text);
+    chat.setWorkspaceStatus(text);
+    if (state === "revoked") {
+      sidebar.setConnStatus(text, "bp-bad");
+    } else if (text) {
+      sidebar.setConnStatus(phase === "starting" ? t("gpui.startup.hub", "Starting hub…") : text, phase === "unavailable" ? "bp-warn" : "");
+    } else if (state === "connected") {
+      sidebar.setConnStatus(t("gpui.acct.connected", "Connected"), "bp-ok");
+    } else if (state === "reconnecting") {
+      sidebar.setConnStatus("Reconnecting…", "bp-warn");
+    } else {
+      sidebar.setConnStatus("Connecting…", "");
+    }
+  }
+
+  onLocaleChange(() => {
+    renderConnStatus(hub.getState());
+    impLbl.textContent = t("gpui.improvements", "Improvements");
+    settingsBtn.title = t("palette.settings", "Settings");
+    settingsBtn.setAttribute("aria-label", t("palette.settings", "Settings"));
+    updateHeader();
+    sidebar.refreshLocale();
+    refreshCreate();
+    chat.refreshLocale();
+    composer.refreshLocale();
+    rail.render();
+    settings.refreshLocale();
+    projectHome.refreshLocale();
+    addProject.refreshLocale();
+  });
+
+  hub.onState((state, hello: HelloFrame | null) => {
+    const epoch = ++connection;
+    settings.resetMachineSetup();
+    if (state === "connected" && hello) {
+      refreshKeys();
+      if (hello.locale) {
+        hubLocale = hello.locale;
+        applyEffectiveLocale();
+      }
+      if (hello.theme) applyHubTheme(hello.theme);
+      if (typeof hello.notifySound === "boolean") notifySound.setEnabled(hello.notifySound);
+      if (hello.name) {
+        hostDisplayName = hello.name;
+        sidebar.setHostName(hello.name);
+      }
+      if (Array.isArray(hello.favoriteModels)) {
+        favoriteModels = hello.favoriteModels;
+        composer.updateFavoriteModels(favoriteModels);
+      }
+      homeInfo = hello.home ?? null;
+      presenceInfo = hello.presence ?? null;
+      sidebar.setHome(homeInfo, presenceInfo);
+      fleetInfo = hello.fleet ?? null;
+      if (settings.isOpen()) void settings.refresh();
+      void refreshM7Live();
+      applyNoProvider(parseNoProvider(hello.noProvider));
+      if (settings.isOpen()) void settings.refresh();
+      if (hub.hasFeature("onboard")) void onboard.refresh();
+      renderConnStatus(state);
+      sendDeskLook(true);
+      // back after a crash (hello.hubBack): said once, for a few seconds
+      const back = typeof (hello as { hubBack?: unknown }).hubBack === "string" ? String((hello as { hubBack?: unknown }).hubBack) : "";
+      if (back) { try { const b = JSON.parse(back) as { reason?: string; text?: string }; if (b.reason === "crash") { sidebar.setConnStatus(t("hub.back.crash", b.text ?? ""), "bp-warn"); window.setTimeout(() => renderConnStatus(hub.getState()), 6000); } } catch { /* nothing to say */ } }
+      composer.setFeatures(hub.hasFeature("images"), hub.hasFeature("voice"));
+      if (Array.isArray(hello.commands)) {
+        helloCommands = hello.commands as SlashCommand[];
+        composer.setCommands(helloCommands);
+      } else {
+        helloCommands = [];
+      }
+      const sync = () => {
+        if (epoch !== connection || hub.restarting) return;
+        void loadLists().then(() => refreshM7Live(), () => {
+          if (epoch !== connection || workspaceLoaded || hub.restarting) return;
+          window.setTimeout(sync, 3000);
+        });
+      };
+      sync();
+      // a clone's pushes may have been missed while the socket was down
+      addProject.reconcile();
+      void flushOutbox();
+    } else {
+      deskPresence.reset();
+      outbox.clearInFlight();
+      syncOutboxBubbles(selectedThreadId);
+      if (state === "revoked") {
+        webNotifier.clearAll();
+        try { clearSidebarCache(window.localStorage); } catch { /* ignore */ }
+      }
+      voice.cancel();
+      renderConnStatus(state);
+    }
+  });
+
+  hub.onFrame((frame) => {
+    if (frame.t === "hub.restarting") {
+      waitForWorkspace(300_000);
+      renderConnStatus(hub.getState());
+      outbox.clearInFlight();
+      syncOutboxBubbles(selectedThreadId);
+      return;
+    }
+    if (frame.t === "notify") {
+      notifySound.onNotifyFrame({ sound: frame.sound });
+      webNotifier.onNotify(frame as Record<string, unknown>);
+      return;
+    }
+    if (frame.t === "notify.clear") {
+      if (typeof frame.key === "string") webNotifier.onClear(frame.key);
+      return;
+    }
+    if (frame.t === "voice") {
+      voice.handleFrame(frame as Record<string, unknown>);
+      return;
+    }
+    if (frame.t === "mcp.oauth") {
+      settings.refreshMcpIfOpen();
+      return;
+    }
+    if (frame.t === "info" && frame.info && typeof frame.info === "object") {
+      const info = frame.info as Record<string, unknown>;
+      if (Object.prototype.hasOwnProperty.call(info, "mcp")) {
+        settings.refreshMcpIfOpen();
+      }
+      if (Object.prototype.hasOwnProperty.call(info, "provider.notice")) {
+        applyNoProvider(parseNoProvider(info["provider.notice"]));
+      }
+      if(info["keybinds.changed"]) refreshKeys();
+      if (Object.prototype.hasOwnProperty.call(info, "sandbox.caps")) sandboxBadge.soon();
+      mgmt.handleInfo(info);
+      if ((homeProjectId || selectedThreadId || selectedSwarmId) && frameAffectsRail(frame as Record<string, unknown>)) {
+        scheduleRailRefresh();
+      }
+      return;
+    }
+    if ((homeProjectId || selectedThreadId || selectedSwarmId) && frameAffectsRail(frame as Record<string, unknown>)) {
+      scheduleRailRefresh();
+    }
+    if (frame.t === "enterprise") {
+      if (onboard.isOpen()) void onboard.refresh();
+      return;
+    }
+    if (frame.t !== "d") return;
+    // a start, a stop or a settings change may have changed the thread's sandbox; many deltas make one question
+    if (selectedThreadId) sandboxBadge.soon(900);
+    const p = frame as DataPush;
+    if (p.k === "info") {
+      settings.refreshMcpIfOpen();
+    }
+    if (onboard.isOpen() && (p.k === "enterprise" || p.k === "enterprise.status" || p.k === "info" || p.k === "setting" || p.k === "onboard" || p.k === "project" || p.k === "bot" || p.k === "accounts")) {
+      void onboard.refresh();
+    }
+    if (p.k === "notify") {
+      notifySound.onNotifyFrame({ sound: p.sound });
+      webNotifier.onNotify(p as unknown as Record<string, unknown>);
+      return;
+    }
+    if (p.k === "clear" || p.k === "notify.clear") {
+      const keys = Array.isArray((p as Record<string, unknown>).keys) ? ((p as Record<string, unknown>).keys as unknown[]) : [];
+      for (const k of keys) {
+        if (typeof k === "string") webNotifier.onClear(k);
+      }
+      if (typeof (p as Record<string, unknown>).key === "string") {
+        webNotifier.onClear((p as Record<string, unknown>).key as string);
+      }
+      return;
+    }
+    if (p.k === "clone" || p.k === "clone.repos" || p.k === "clone.signin") {
+      addProject.handleFrame(p);
+      return;
+    }
+    switch (p.k) {
+      case "project": {
+        const proj = p.project as ProjectItem | undefined;
+        if (!proj) break;
+        const idx = projects.findIndex((x) => x.id === proj.id);
+        if (idx >= 0) projects[idx] = proj;
+        else projects.unshift(proj);
+        sidebar.setData(projects, threads, bots, rooms);
+        updateHeader();
+        scheduleSectionsRefresh();
+        break;
+      }
+      case "thread": {
+        const th = p.thread as ThreadItem | undefined;
+        if (!th) break;
+        const idx = threads.findIndex((x) => x.id === th.id);
+        if (idx >= 0) threads[idx] = th;
+        else threads.unshift(th);
+        sidebar.setData(projects, threads, bots, rooms);
+        if (th.id === selectedThreadId) {
+          chat.updateThreadMeta(th);
+          updateHeader();
+          composer.setState(true, th.state === "working");
+        }
+        scheduleSectionsRefresh();
+        break;
+      }
+      case "thread.removed": {
+        const id = String(p.id ?? "");
+        threads = threads.filter((x) => x.id !== id);
+        sidebar.setData(projects, threads, bots, rooms);
+        scheduleSectionsRefresh();
+        break;
+      }
+      case "entry": {
+        if (p.entry && typeof p.thread === "string") {
+          const entry = p.entry as EntryItem;
+          outbox.ackSeen(p.thread, [entry]);
+          if (p.thread === selectedThreadId) {
+            chat.upsertEntry(entry);
+            // a message of the person's (from here or another client) joins or leaves the queue
+            if (entry.kind === "user") void refreshQueue(selectedThreadId);
+          }
+        }
+        break;
+      }
+      case "queue": {
+        if (typeof p.thread === "string" && p.thread === selectedThreadId) void refreshQueue(p.thread);
+        break;
+      }
+      case "work": {
+        // the thread's background work as it is now (null: none left)
+        if (typeof p.thread === "string") {
+          const work = parseWork(p.subs);
+          const held = threadCache.get(p.thread);
+          if (held) { held.work = work; delete held.hashes["@work"]; }
+          if (p.thread === selectedThreadId) { workStrip.set(p.thread, work); subView.moved(p.thread); }
+        }
+        break;
+      }
+      case "entry.removed": {
+        if (p.thread === selectedThreadId && typeof p.id === "string") chat.removeEntry(p.id);
+        break;
+      }
+      case "room.post.removed": {
+        if (typeof p.room === "string" && typeof p.id === "string") swarmView.removePost(p.room, p.id);
+        break;
+      }
+      case "turn": {
+        if (p.thread === selectedThreadId) {
+          const st = String(p.state ?? "idle");
+          composer.setState(true, st === "working");
+          void refreshRail(selectedThreadId, threadGen);
+          void refreshQueue(selectedThreadId);
+        }
+        scheduleSectionsRefresh();
+        break;
+      }
+      case "btw": {
+        if (p.thread === selectedThreadId) {
+          chat.showBtw(String(p.q ?? ""), String(p.a ?? ""));
+        }
+        break;
+      }
+      case "unanswered": {
+        if (p.thread === selectedThreadId) {
+          chat.setUnanswered((p.unanswered as UnansweredNotice | null) ?? null);
+        }
+        break;
+      }
+      case "theme": {
+        if (typeof p.theme === "string") applyHubTheme(p.theme);
+        break;
+      }
+      case "home": {
+        homeInfo = (p.home as HomeInfo | null | undefined) ?? null;
+        sidebar.setHome(homeInfo, presenceInfo);
+        if (settings.isOpen()) void settings.refresh();
+      if (hub.hasFeature("onboard")) void onboard.refresh();
+        break;
+      }
+      case "fleet": {
+        fleetInfo = (p.fleet as FleetInfo | null | undefined) ?? null;
+        if (settings.isOpen()) void settings.refresh();
+        void refreshM7Live();
+        break;
+      }
+      case "fleet.update": {
+        if (p.state && typeof p.state === "object") {
+          settings.setFleetUpdate(p.state as never);
+        }
+        break;
+      }
+      case "presence": {
+        presenceInfo = (p.presence as PresenceInfo | null | undefined) ?? null;
+        sidebar.setHome(homeInfo, presenceInfo);
+        break;
+      }
+      case "favorites": {
+        if (Array.isArray(p.favorites)) {
+          favoriteModels = p.favorites.filter((x): x is string => typeof x === "string");
+          composer.updateFavoriteModels(favoriteModels);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  });
+
+  window.addEventListener("keydown", (e) => {
+    const key = e.key.toLowerCase();
+    if(e.defaultPrevented||e.isComposing)return;
+    if(!settings.isOpen()&&!palette.isOpen()&&!(e.target instanceof Element&&e.target.closest(".cm-editor,.xterm"))){
+      if (matchesKey(e, "new-project", "secondary-alt-p")) {
+        e.preventDefault();
+        if (!e.repeat) executePaletteAction({ type: "new-project" });
+        return;
+      }
+      const act:Record<string,PaletteAction>={
+        term:{type:"rail",id:"terminal"},files:{type:"rail",id:"files"},diff:{type:"rail",id:"diff"},
+        sidebar:{type:"sidebar"},prev:{type:"prev-thread"},next:{type:"next-thread"},
+        new:{type:"new-thread",projectId:threads.find(t=>t.id===selectedThreadId)?.project||homeProjectId||CHATS}
+      };
+      for(const [id,a] of Object.entries(act))if(matchesKey(e,id,"")){e.preventDefault();executePaletteAction(a);return}
+      if (matchesKey(e, "viewer-window", "") && (popout.state() || (activeRailKind && canPopOut(activeRailKind)))) {
+        e.preventDefault();
+        if (!e.repeat) {
+          if (popout.state()) popout.dockBack();
+          else popOutViewer(activeRailKind, undefined, false);
+        }
+        return;
+      }
+      if(matchesKey(e,"models","")){e.preventDefault();composer.openModelPicker();return}
+      if(matchesKey(e,"search","")){e.preventDefault();palette.open();return}
+      if(matchesKey(e,"stop","")&&selectedThreadId){
+        e.preventDefault();void hub.rpc("turn.interrupt",{thread:selectedThreadId}).catch(()=>{});return
+      }
+      if(matchesKey(e,"settle","")&&selectedThreadId){
+        e.preventDefault();void runThreadAct(selectedThreadId,threads.find(t=>t.id===selectedThreadId)?.settled?"unsettle":"settle");return
+      }
+      for(const tab of mgmt.getTabs())if(matchesKey(e,"mgmt-"+tab.id,"")){
+        e.preventDefault();mgmt.openTab(tab.id);return
+      }
+      if(matchesKey(e,"focus-key","")){e.preventDefault();composer.focus();return}
+    }
+    if (matchesKey(e,"streamer","secondary-shift-alt-s")) {
+      e.preventDefault();
+      if (!e.repeat) setStreamer(!isStreamerOn());
+    } else if (matchesKey(e,"palette","secondary-k") || ((e.ctrlKey || e.metaKey)&&e.shiftKey&&key==="p")) {
+      e.preventDefault();
+      if (palette.isOpen()) palette.close();
+      else palette.open();
+    } else if (matchesKey(e,"new-chat","secondary-shift-n") || (e.shiftKey && e.altKey && e.code==="KeyN")) {
+      // New chat. A browser keeps Ctrl/Cmd+Shift+N for itself (it never arrives here); Alt+Shift+N always does
+      e.preventDefault();
+      void createThread(CHATS);
+    } else if (e.key === "Escape" || matchesKey(e, "close", "escape")) {
+      const moving = document.querySelector('[data-testid="move-project-modal"]');
+      if (moving) { moving.remove(); return; }
+      if (palette.isOpen()) palette.close();
+      else if (composer.isModelPickerOpen()) composer.closeModelPicker();
+      else if (addProject.isOpen()) addProject.escape();
+      else if (settings.isOpen()) settings.handleEscape();
+      else if (chat.closePlanRevise()) { /* handled by plan revise drawer */ }
+      else if (mgmt.isOpen()) mgmt.closePanel();
+      else if (viewerFullscreen) {
+        viewerFullscreen = false;
+        syncRightArea();
+        viewerController?.refreshHeader?.();
+      }
+    }
+  });
+
+  try {
+    const cached = loadSidebarCache(window.localStorage);
+    if (cached) {
+      if (cached.hostName) {
+        hostDisplayName = cached.hostName;
+        sidebar.setHostName(cached.hostName);
+      }
+      if (cached.machines) { machineList = cached.machines; sidebar.setMachines(cached.machines); }
+      projects = cached.projects;
+      threads = cached.threads;
+      bots = cached.bots;
+      rooms = cached.rooms;
+      sections = cached.sections;
+      shellHashes = cached.shellHashes;
+      for (const f of cached.openSectionFolds) openSectionFolds.add(f);
+      sidebar.setData(projects, threads, bots, rooms);
+      sidebar.setSections(sections, bots, rooms);
+    }
+  } catch { /* ignore */ }
+
+  // Run in terminal (md.ts, the desktop's copyable.rs run_button): the chat's terminal opens with the command typed in, not run.
+  // The terminal pane is its own chunk: the command waits on `window` until its shell is at the prompt (viewers/terminal.ts).
+  window.addEventListener(RUN_IN_TERMINAL_EVENT, (e) => {
+    const cmd = String((e as CustomEvent<{ cmd?: string }>).detail?.cmd ?? "");
+    if (!cmd.trim()) return;
+    if (!selectedThreadId) {
+      composer.showError(t("gpui.c.term.nothread", "Open a thread first: the terminal works in its folder."));
+      return;
+    }
+    (window as Window & { bpTermPrefill?: { cmd: string; at: number } | null }).bpTermPrefill = { cmd, at: Date.now() };
+    if (activeRailKind !== "terminal") openViewer("terminal");
+    window.dispatchEvent(new CustomEvent("bp-term-prefill"));
+  });
+
+  // Streamer mode (streamer.ts, the desktop's streamer.rs): the page's own projects and groups at once, the hub's identifiers
+  // (privacy.ids: account emails and labels, machines, home, login) as soon as they come
+  const streamerDom = new StreamerDom(document.body, () => setStreamer(!isStreamerOn()), brandName);
+  let hubIds: Ids = emptyIds();
+  const pageIds = (): Ids => {
+    const ids = emptyIds();
+    for (const p of projects) if (p.title) ids.projects.push({ title: p.title, folder: "" });
+    for (const sec of sections ?? []) {
+      const g = sec as { id?: string; group?: string; title?: string };
+      if ((g.group || g.id?.startsWith("group:")) && g.title) ids.groups.push(g.title);
+    }
+    return ids;
+  };
+  let pageIdsKey = "";
+  let streamerCheck = false;
+  const applyStreamer = (): void => {
+    const page = pageIds();
+    pageIdsKey = JSON.stringify(page);
+    const masker = isStreamerOn() ? new Masker(mergeIds(hubIds, page)) : null;
+    composer.setDraftRedactor(masker ? value => masker.maskDraft(value) : null);
+    if (masker) webNotifier.clearAll();
+    streamerDom.setMasker(masker);
+  };
+  const refreshStreamerIds = async (): Promise<void> => {
+    if (!isStreamerOn() || hub.getState() !== "connected") return;
+    try {
+      hubIds = idsFromHub(await hub.rpc("privacy.ids", {}));
+    } catch {
+      /* an older hub, or a policy that denies it: the patterns and the page's own names still apply */
+    }
+    applyStreamer();
+  };
+  window.addEventListener(STREAMER_EVENT, () => {
+    applyStreamer();
+    void refreshStreamerIds();
+  });
+  window.addEventListener("storage", (e) => {
+    if (e.key === "bp.streamer") {
+      applyStreamer();
+      void refreshStreamerIds();
+    }
+  });
+  hub.onState((state) => {
+    if (state === "connected") { void refreshStreamerIds(); void focusView.refresh(); }
+    else notifySound.reset();
+  });
+  // a project or group added or renamed: the masker learns its name (the page's lists changed after a push)
+  hub.onFrame((frame) => {
+    if (!isStreamerOn() || frame.t !== "d") return;
+    if (streamerCheck) return;
+    streamerCheck = true;
+    queueMicrotask(() => {
+      streamerCheck = false;
+      if (isStreamerOn() && JSON.stringify(pageIds()) !== pageIdsKey) applyStreamer();
+    });
+  });
+  applyStreamer();
+
+  waitForWorkspace(60_000);
+  renderConnStatus(hub.getState());
+  hub.connect();
+  if (DEV_PROFILE) devStart((m, p) => hub.rpc(m, p));
+}
+
+/** The popped-out viewer window (`/#bp-popout=…`, viewer-popout.ts): the whole viewer pane on its own hub connection, no chat.
+ *  Header: project / thread and a compact tab strip of the rail's pages (switched here); below the viewer, the project's
+ *  BOM / Checks / Lifecycle / Plan / Fab strip and its panel, as under the docked pane. */
+function mountPopoutApp(spec: PopoutSpec): void {
+  const root = document.getElementById("root");
+  if (!root) return;
+  try {
+    if (localStorage.getItem("bp.theme") === "light") hubTheme = "light";
+    if (resolveTheme(themePref, hubTheme) === "light") document.documentElement.classList.add("light");
+    if (localePref !== "auto") setLocale(localePref);
+  } catch { /* ignore */ }
+  root.classList.add("bp-popout-root");
+  document.body.classList.add("bp-popout-body");
+
+  const head = document.createElement("header");
+  head.className = "bp-popout-head";
+  head.setAttribute("data-testid", "popout-head");
+  const crumb = document.createElement("div");
+  crumb.className = "bp-popout-crumb";
+  const projEl = document.createElement("span");
+  projEl.className = "bp-popout-proj";
+  projEl.setAttribute("data-testid", "popout-project");
+  const crumbSep = document.createElement("span");
+  crumbSep.className = "bp-crumb-sep";
+  crumbSep.textContent = "/";
+  const threadEl = document.createElement("span");
+  threadEl.className = "bp-popout-thread";
+  threadEl.setAttribute("data-testid", "popout-thread");
+  crumb.append(projEl, crumbSep, threadEl);
+  const tabsEl = document.createElement("nav");
+  tabsEl.className = "bp-popout-tabs";
+  tabsEl.setAttribute("aria-label", t("web.popout.tabs", "Viewer pages"));
+  tabsEl.setAttribute("data-testid", "popout-tabs");
+  // the window's one exit: back into the main window (closing the window does the same)
+  const dockBtn = document.createElement("button");
+  dockBtn.type = "button";
+  dockBtn.className = "bp-popout-dock";
+  dockBtn.textContent = t("web.popout.dock.back", "Dock back");
+  dockBtn.setAttribute("data-testid", "popout-dock-btn");
+  head.append(crumb, tabsEl, dockBtn);
+
+  const mainRow = document.createElement("div");
+  mainRow.className = "bp-popout-main";
+  const paneEl = document.createElement("section");
+  paneEl.className = "bp-viewer-pane bp-popout-pane";
+  paneEl.setAttribute("data-testid", "viewer-pane-popout");
+  mainRow.append(paneEl);
+  const footEl = document.createElement("div");
+  footEl.className = "bp-popout-foot";
+  const statusEl = document.createElement("div");
+  statusEl.className = "bp-popout-status";
+  statusEl.setAttribute("data-testid", "popout-status");
+  statusEl.hidden = true;
+  root.replaceChildren(head, mainRow, footEl, statusEl);
+  overflowEdges(tabsEl, t("web.popout.tabs", "Viewer pages"), "popout-tabs");
+
+  const hub = new HubClient();
+  // Popouts boot without mountApp and have their own DOM and hub connection.
+  const privacy = new StreamerDom(document.body, () => setStreamer(!isStreamerOn()), crumb);
+  let popoutIds = emptyIds();
+  function applyPrivacy(): void {
+    const on = isStreamerOn();
+    privacy.setMasker(on ? new Masker(popoutIds) : null);
+    if (on && hub.getState() === "connected") {
+      void hub.rpc("privacy.ids", {}).then(raw => {
+        popoutIds = idsFromHub(raw);
+        if (isStreamerOn()) privacy.setMasker(new Masker(popoutIds));
+      }).catch(() => { /* keep local patterns and covered viewer if the hub is offline */ });
+    }
+  }
+  window.addEventListener(STREAMER_EVENT, applyPrivacy);
+  window.addEventListener("storage", e => { if (e.key === "bp.streamer" || e.key === null) applyPrivacy(); });
+  hub.onState(state => { if (state === "connected") applyPrivacy(); });
+  applyPrivacy();
+  let curKind = spec.kind;
+  let curThread = spec.thread;
+  let curPath = spec.target?.path || "";
+  let threadGen = 0;
+  let railRows: RailEntry[] = [];
+  let railGen = 0;
+  let ctxRoot = "";
+
+  const fillCrumb = (project: string, title: string): void => {
+    if (project && !popoutIds.projects.some(p => p.title === project)) {
+      popoutIds.projects.push({ title: project, folder: "" });
+      if (isStreamerOn()) privacy.setMasker(new Masker(popoutIds));
+    }
+    projEl.textContent = project;
+    projEl.hidden = !project;
+    crumbSep.hidden = !project || !title;
+    threadEl.textContent = title;
+  };
+  fillCrumb("", "");
+
+  let openPage: (kind: string) => void = () => {};
+  function renderTabs(): void {
+    tabsEl.replaceChildren();
+    for (const tab of popoutTabs(railRows, curKind)) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "bp-popout-tab" + (tab.active ? " is-on" : "");
+      b.textContent = trs(tab.label);
+      b.disabled = tab.disabled;
+      if (tab.why) b.title = trs(tab.why);
+      b.setAttribute("aria-pressed", tab.active ? "true" : "false");
+      b.setAttribute("data-testid", `popout-tab-${tab.id}`);
+      b.addEventListener("click", () => { if (!tab.active) openPage(tab.id); });
+      tabsEl.append(b);
+    }
+  }
+
+  async function refreshRail(): Promise<void> {
+    if (hub.getState() !== "connected" || !hub.hasFeature("rail")) return;
+    const gen = ++railGen;
+    try {
+      const res = await hub.rpc<{ rail?: RailEntry[] | null; items?: RailEntry[]; has?: RailHas }>("viewer.rail", { thread: curThread, page: curKind });
+      if (gen !== railGen) return;
+      railRows = Array.isArray(res.rail) ? res.rail : Array.isArray(res.items) ? res.items : [];
+      renderTabs();
+      // the page went away here (the board was deleted): show the first page there is, never close the window
+      if (res.has && !hasForKind(res.has, curKind)) {
+        const next = popoutTabs(railRows, "").find((x) => !x.disabled && hasForKind(res.has, x.id));
+        if (next) openPage(next.id);
+      }
+    } catch { /* keep the tabs there are */ }
+  }
+
+  hub.onState((state, hello) => {
+    statusEl.hidden = state === "connected";
+    statusEl.textContent = state === "connected" ? "" : t("web.popout.reconnecting", "Reconnecting to the hub…");
+    if (state === "connected" && hello) {
+      if (hello.locale) {
+        hubLocale = hello.locale;
+        applyEffectiveLocale();
+      }
+      if (hello.theme) applyHubTheme(hello.theme);
+      void refreshRail();
+    }
+  });
+  // the main window changed the theme (Settings): follow it
+  window.addEventListener("storage", (e) => {
+    if (e.key === "bp.theme.pref") {
+      themePref = parseThemePref(e.newValue);
+      applyEffectiveTheme();
+    } else if (e.key === "bp.theme" && themePref === "auto" && (e.newValue === "light" || e.newValue === "dark")) {
+      hubTheme = e.newValue;
+      applyEffectiveTheme();
+    }
+  });
+
+  runPopoutWindow(spec, hub, (papi) => {
+    const mgmt = new MgmtStrip(mainRow, footEl, {
+      hub,
+      getThreadId: () => curThread,
+      getThreadGen: () => threadGen,
+      onSendText: papi.sendText,
+      onInsertDraft: papi.insertDraft,
+      onOpenChange: (open) => mainRow.classList.toggle("bp-has-mgmt", open),
+    });
+    const watchStrip = async (): Promise<void> => {
+      if (!hub.hasFeature("mgmt")) return mgmt.clear();
+      const gen = threadGen;
+      let path = ctxRoot;
+      if (!path && hub.hasFeature("viewers")) {
+        try {
+          const files = await hub.rpc<{ root?: string; pcb?: string; sch?: string }>("viewer.files", { thread: curThread });
+          path = files.pcb || files.sch || files.root || "";
+        } catch { /* ignore */ }
+      }
+      if (gen !== threadGen) return;
+      if (path) await mgmt.watchProject(path);
+      else mgmt.clear();
+    };
+    hub.onFrame((frame) => {
+      const p = frame as DataPush;
+      if (p.k === "theme" && typeof p.theme === "string") applyHubTheme(p.theme);
+      if (frame.t === "info" && frame.info && typeof frame.info === "object") {
+        const info = frame.info as Record<string, unknown>;
+        mgmt.handleInfo(info);
+        if (frameAffectsRail(frame as Record<string, unknown>)) void refreshRail();
+      }
+    });
+    hub.onState((state) => { if (state === "connected") void watchStrip(); });
+
+    const syncDock = (): void => {
+      const can = papi.canDock();
+      dockBtn.disabled = !can;
+      dockBtn.title = can
+        ? t("web.popout.dock.tip", "Put the viewer back in the main window (Ctrl+Shift+D)")
+        : t("web.popout.dock.none", "The main window is closed: open Backplane to dock this");
+    };
+    dockBtn.addEventListener("click", () => papi.dock(curKind, curPath ? { path: curPath } : undefined));
+    const ctl = (mountViewerPane as ViewerMountFn)(paneEl, {
+      hub,
+      getThreadId: papi.getThreadId,
+      closeViewer: papi.closeViewer,
+      hideClose: true,
+      onPageChange: (kind, label, file, path) => {
+        curPath = path;
+        if (kind && kind !== curKind) {
+          curKind = kind;
+          renderTabs();
+          void refreshRail();
+        }
+        papi.onPageChange(kind, label, file, path);
+      },
+    });
+    const open = (kind: string, thread: string, target?: { path?: string; line?: number }): void => {
+      if (thread !== curThread) {
+        curThread = thread;
+        threadGen++;
+        ctxRoot = "";
+        fillCrumb("", "");
+        void watchStrip();
+      }
+      curKind = kind;
+      renderTabs();
+      ctl.open(kind, thread, target);
+      ctl.refreshHeader?.();
+      void refreshRail();
+    };
+    openPage = (kind) => open(kind, curThread);
+    // rows that may not fit a narrow window: one line each, scrolled, with named ‹ › edges when something is cut off
+    const actions = paneEl.querySelector<HTMLElement>(".bp-vh-actions");
+    if (actions) overflowEdges(actions, t("web.popout.tools", "Viewer tools"), "popout-tools");
+    const historyBar = paneEl.querySelector<HTMLElement>(".bp-history-bar");
+    if (historyBar) overflowEdges(historyBar, t("web.popout.history", "History"), "popout-history");
+    const strip = footEl.querySelector<HTMLElement>(".bp-mgmt-strip");
+    if (strip) overflowEdges(strip, t("web.popout.project.tools", "Project tools"), "popout-strip");
+    syncDock();
+    return {
+      open,
+      // `has` from the main window: re-read the tabs (the pane picks another page rather than closing the window)
+      reconcileHas: () => { void refreshRail(); },
+      refreshHeader: () => {
+        syncDock();
+        ctl.refreshHeader?.();
+      },
+      setContext: (ctx) => {
+        fillCrumb(ctx.project, ctx.title);
+        if (ctx.root !== ctxRoot) {
+          ctxRoot = ctx.root;
+          void watchStrip();
+        }
+      },
+    };
+  });
+  hub.connect();
+}
+
+function boot(): void {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("mode") === "wasm" || window.location.hash === "#wasm") {
+    window.location.replace("/wasm.html" + window.location.search);
+    return;
+  }
+  let hash = window.location.hash;
+  const opaque = /^#viewer=([A-Za-z0-9_-]{1,64})$/.exec(hash);
+  if (opaque) {
+    const key = "bp.viewer." + opaque[1];
+    const url = history.state?.viewer || sessionStorage.getItem(key);
+    if (typeof url === "string" && url.startsWith("/#")) {
+      hash = url.slice(1);
+      history.replaceState({ viewer: url }, "", window.location.href);
+      sessionStorage.removeItem(key);
+    }
+  }
+  const popout = parsePopoutHash(hash);
+  if (popout) mountPopoutApp(popout);
+  else mountApp();
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", boot);
+} else {
+  boot();
+}

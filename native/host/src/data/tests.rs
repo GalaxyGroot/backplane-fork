@@ -1,0 +1,2012 @@
+//! The phone data API over a real socket (JSON frames, and CBOR for the default), with fake project/thread handlers that commit what the real ones commit.
+use super::*;
+use crate::api::{Caller, Fut, RpcHandler};
+use crate::hub::Cfg;
+use crate::presenter::Canned;
+use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
+
+#[test]
+fn fleet_update_remembers_nonempty_changes_even_when_malformed() {
+    let valid = json!({"fleet.update": r#"{"n":1}"#});
+    let mut sent = s(&valid, "fleet.update").to_owned();
+    for info in [json!({}), json!({"fleet.update": 42}), json!({"fleet.update": ""}), valid.clone()] {
+        assert_eq!(changed_fleet_update(&info, &mut sent), None);
+        assert_eq!(sent, r#"{"n":1}"#);
+    }
+    let bad = json!({"fleet.update": "{"});
+    assert_eq!(changed_fleet_update(&bad, &mut sent), None);
+    assert_eq!(sent, "{");
+    assert_eq!(changed_fleet_update(&bad, &mut sent), None);
+    assert_eq!(changed_fleet_update(&valid, &mut sent), Some(json!({"n":1})));
+    assert_eq!(changed_fleet_update(&valid, &mut sent), None);
+    assert_eq!(changed_fleet_update(&json!({"fleet.update": "null"}), &mut sent), Some(Value::Null));
+}
+
+struct Fake(Arc<Hub>);
+impl RpcHandler for Fake {
+    fn methods(&self) -> &'static [&'static str] { &["project.add", "project.new", "thread.create", "thread.move_project", "thread.modes", "thread.effort", "thread.provider", "ask.answer", "turn.interrupt", "thread.pin", "thread.rename", "thread.detach", "setting.set", "thread.review", "thread.snooze"] }
+    fn call<'a>(&'a self, h: &'a Arc<Hub>, _w: &'a Caller, id: &'a Value, m: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
+        Box::pin(async move {
+            let _ = &self.0; let at = now_ms() / 1000;
+            let n = h.store.len();
+            match m {
+                "project.add" => { let root = s(p, "path"); h.commit(&json!({"$":"ProjectCreated","id":format!("p{n}"),"title":root.rsplit('/').next().unwrap_or(""),"root":root,"at":at})).await.unwrap(); vec![json!({"t":"reply","id":id,"ok":true})] }
+                "thread.create" => { let t = format!("t{n}"); h.commit(&json!({"$":"ThreadCreated","id":t,"project":s(p,"project"),"title":if s(p,"title").is_empty(){"New thread"}else{s(p,"title")},"env":if s(p,"env").is_empty(){"(setting)"}else{s(p,"env")},"branch":"","worktree":"","provider":p["provider"].as_str().unwrap_or("claude"),"model":s(p,"model"),"at":at})).await.unwrap(); vec![json!({"t":"reply","id":id,"ok":true,"thread":t})] }
+                "thread.move_project" => { h.commit(&json!({"$":"ThreadProjectSet","id":s(p,"thread"),"project":s(p,"project"),"at":at})).await.unwrap(); vec![json!({"t":"reply","id":id,"ok":true})] }
+                // /project's request: a folder named "full" holds something, any other is made with its first thread
+                "project.new" => if s(p, "path") == "full" { vec![json!({"t":"reply","id":id,"ok":false,"error":"/h/full is there and is not empty.","result":{"error":"/h/full is there and is not empty.","exists":"/h/full"}})] }
+                    else { assert_eq!(p["empty"], true); vec![json!({"t":"reply","id":id,"ok":true,"thread":format!("made-{}", s(p, "text").len())})] },
+                // (the commands lane's: `for` 1h, tomorrow, 1w or off)
+                "thread.snooze" => { assert!(matches!(s(p, "for"), "1h" | "tomorrow" | "1w" | "off"), "the span as the row gave it: {p}");
+                    h.commit(&json!({"$":"ThreadSnoozed","id":s(p,"thread"),"until":if s(p, "for") == "off" { 0 } else { at + 3600 },"at":at})).await.unwrap(); vec![json!({"t":"reply","id":id,"ok":true})] }
+                "thread.review" => { h.commit(&json!({"$":"SettingSet","key":format!("review.ro.{}", s(p, "thread")),"value":if p["on"] == true { "1" } else { "0" },"at":at})).await.unwrap(); vec![json!({"t":"reply","id":id,"ok":true})] }
+                "ask.answer" => { h.commit(&json!({"$":"AskClosed","id":s(p,"id"),"answer":s(p,"answer"),"at":at})).await.unwrap(); vec![json!({"t":"reply","id":id,"ok":true})] }
+                "thread.modes" | "thread.effort" | "thread.provider" | "turn.interrupt" | "thread.pin" | "thread.rename" | "thread.detach" | "setting.set" => vec![json!({"t":"reply","id":id,"ok":true})],
+                _ => vec![json!({"t":"reply","id":id,"ok":false,"error":"no"})],
+            }
+        })
+    }
+}
+const LOG: &str = r#"{"$":"ProjectCreated","id":"p1","title":"alpha","root":"/tmp/alpha","at":1700000000}
+{"$":"ProjectCreated","id":"p2","title":"beta","root":"/tmp/beta","at":1700000001}
+{"$":"ThreadCreated","id":"t1","project":"p1","title":"First","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000010}
+{"$":"ThreadCreated","id":"t2","project":"p1","title":"Second","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000020}
+{"$":"ThreadCreated","id":"t3","project":"p2","title":"Third","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000030}
+{"$":"MessagePosted","thread":"t1","msg":"m1","role":"user","text":"hello there","at":1700000011}
+{"$":"MessagePosted","thread":"t1","msg":"m2","role":"assistant","text":"hi, how can I help with this long reply that goes on","at":1700000012}
+{"$":"ActivityLogged","thread":"t1","act":"a1","tone":"tool","kind":"Bash","summary":"ls -la","at":1700000013}
+{"$":"AskOpened","id":"q1","thread":"t1","kind":"approval","tool":"Bash","detail":"rm -rf x","options":"","at":1700000014}
+{"$":"ThreadArchived","id":"t3","archived":true,"at":1700000031}
+"#;
+async fn up(name: &str) -> (crate::hub::TestHub, u16) { up_with(name, "").await }
+/// `up` with more of the log after LOG's lines.
+async fn up_with(name: &str, more: &str) -> (crate::hub::TestHub, u16) {
+    let dir = crate::plat::tmp::dir(&format!("data-{name}"));
+    std::fs::write(dir.join("token"), "tok").unwrap(); std::fs::write(dir.join("events.jsonl"), format!("{LOG}{more}")).unwrap();
+    let cfg = Cfg { home: dir.to_path_buf(), version: "0.14.0".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() };
+    let hub = Hub::start(cfg, Arc::new(Canned { reply: json!({}) })).await.unwrap();
+    hub.register_rpc(Arc::new(Fake(hub.clone())));
+    hub.register_rpc(Arc::new(crate::settings::set::ModelsFavoriteRpc));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap(); let port = l.local_addr().unwrap().port();
+    { let hub = hub.clone(); tokio::spawn(async move { loop { let (st, _) = l.accept().await.unwrap(); let h = hub.clone(); tokio::spawn(async move { let _ = wire::serve_with(h, st, false).await; }); } }); }
+    (crate::hub::TestHub { hub, _tmp: dir }, port)
+}
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+async fn open(port: u16, q: &str) -> Ws { connect_async(format!("ws://127.0.0.1:{port}/ws?data=1{q}&token=tok")).await.unwrap().0 }
+async fn next(ws: &mut Ws) -> Value {
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("a frame in time").unwrap().unwrap();
+        let v = match m { Message::Text(t) => serde_json::from_str(t.as_str()).unwrap(), Message::Binary(b) => crate::cbor::decode(&b).unwrap(), _ => continue };
+        if v["t"] != "hb" { return v }
+    }
+}
+async fn ask(ws: &mut Ws, id: u64, m: &str, p: Value) -> Value {
+    ws.send(Message::Text(json!({"id":id,"m":m,"p":p}).to_string().into())).await.unwrap();
+    loop { let v = next(ws).await; if v["t"] == "reply" && v["id"] == id { return v } }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_hello_capabilities_and_both_encodings() {
+    assert_eq!(crate::hub::capabilities()["data"]["proto"], "data/1"); assert_eq!(crate::hub::capabilities()["data"]["features"], json!(["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "browserTabs", "diff", "review", "codereview", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "accounts.usage", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb", "delete", "rail.project", "skillrefs", "look", "presence", "fleet", "tasks", "approvalcards", "memconflicts", "secondmachine", "seqDelta", "machineTerminal", "orderCancel", "voiceAttachments", "streamer", "sandbox", "glance", "widgets"]));
+    let (_h, port) = up("hello").await;
+    let mut ws = open(port, "&enc=json").await; let v = next(&mut ws).await;
+    assert_eq!((v["t"].as_str(), v["proto"].as_str()), (Some("hello"), Some("data/1"))); assert_eq!(v["hub"], format!("127.0.0.1:{port}"), "the hub as asked (the Host header)"); assert!(v["name"].is_string(), "the machine's name: {v}"); assert_eq!(v["features"], json!(["images", "actions", "search", "models", "mentions", "bots", "notify", "viewers", "files", "browser", "browserTabs", "diff", "review", "codereview", "fold", "picker", "voice", "order", "layers", "onboard", "push", "settled", "commands", "work", "star", "accounts", "accounts.usage", "machines", "history", "terms", "links", "devices", "queue", "buy", "status", "subview", "find", "notifysettings", "ring", "hubOffer", "swarm", "sections", "telemetryNotice", "mcpsettings", "skillsettings", "fabprofile", "plan", "mgmt", "replyImages", "cats", "projectcard", "termChat", "copy", "reviewmode", "rail", "gerbers", "follow", "browserstart", "restarting", "fileLinks", "layout", "clone", "reply", "deflate", "open", "shell", "home", "fork", "blobs", "keptChunks", "threadContext", "noProvider", "projecthome", "ringnotes", "chats", "solidcraftWeb", "delete", "rail.project", "skillrefs", "look", "presence", "fleet", "tasks", "approvalcards", "memconflicts", "secondmachine", "seqDelta", "machineTerminal", "orderCancel", "voiceAttachments", "streamer", "sandbox", "glance", "widgets"]), "a hub from before images does not list it"); assert!(v["now"].as_u64().unwrap() > 1_600_000_000_000);
+    // the default is binary CBOR with plain string keys
+    let mut c = open(port, "").await; let m = tokio::time::timeout(Duration::from_secs(5), c.next()).await.unwrap().unwrap().unwrap();
+    let Message::Binary(b) = m else { panic!("binary") }; assert!(b.windows(5).any(|w| w == b"proto"), "plain keys, not the hub's dictionary");
+    assert!(b.windows(6).any(|w| w == b"data/1"), "hello names the protocol"); // (the hub's own decoder reads at most 32-bit widths; `now` is a 64-bit millisecond count)
+    // no credential, no socket
+    assert!(connect_async(format!("ws://127.0.0.1:{port}/ws?data=1&enc=json")).await.is_err());
+}
+#[test]
+fn entries_response_preserves_wire_bytes_and_reuses_buffers() {
+    for (id, next, meta) in [("local", Value::Null, true), ("L1~far", json!("42"), false)] {
+        let thread = json!({"id":id,"title":"sample"});
+        let out = vec![json!({"kind":"user","text":"sample","attachments":[{"id":"a"}]}); 32];
+        let buffers = |t: &Value, rows: &[Value], cursor: &Value| (
+            t["id"].as_str().unwrap().as_ptr(),
+            rows.as_ptr(),
+            cursor.as_str().map(str::as_ptr),
+        );
+        let original = buffers(&thread, &out, &next);
+        let mut old = json!({"thread":thread,"entries":out,"next":next});
+        let mut new = entries_response(thread, out, next);
+        for page in [&mut old, &mut new] {
+            if meta {
+                page["budget"] = json!({"paused":false});
+                page["quota"] = json!({"remaining":1});
+                page["tokChip"] = json!("1k");
+            }
+        }
+        for json_mode in [true, false] {
+            assert_eq!(pack(&old, json_mode), pack(&new, json_mode));
+        }
+        let stored = |page: &Value| buffers(&page["thread"], page["entries"].as_array().unwrap(), &page["next"]);
+        let before = stored(&old);
+        assert_ne!(before.0, original.0);
+        assert_ne!(before.1, original.1);
+        if original.2.is_some() { assert_ne!(before.2, original.2); }
+        assert_eq!(stored(&new), original);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_entries_newest_page_first_with_asks_but_no_partial_reply() {
+    let (hub, port) = up("entries").await; let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    let r = ask(&mut ws, 1, "thread.entries", json!({"thread":"t1","limit":2})).await; let e = r["result"]["entries"].as_array().unwrap();
+    let kinds: Vec<&str> = e.iter().map(|x| x["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["assistant", "tool", "ask"], "the newest page, oldest to newest, with the open ask last: {e:?}");
+    assert_eq!(e[1]["tool"], json!({"name":"Bash","summary":"ls -la","state":"done"}));
+    let a = &e[2]["ask"]; assert_eq!((a["id"].as_str(), a["state"].as_str()), (Some("q1"), Some("open"))); assert_eq!(a["options"][0]["id"], "accept"); assert!(a["question"].as_str().unwrap().contains("rm -rf x"));
+    let cursor = r["result"]["next"].as_str().unwrap().to_string();
+    let r = ask(&mut ws, 2, "thread.entries", json!({"thread":"t1","before":cursor})).await; let e = r["result"]["entries"].as_array().unwrap();
+    assert_eq!((e.len(), e[0]["kind"].as_str(), e[0]["text"].as_str()), (1, Some("user"), Some("hello there"))); assert!(r["result"]["next"].is_null());
+    // Reconnect while text is in flight. Neither the page nor the hashed open may include it.
+    hub.live_delta("t1", "partial text").await.unwrap();
+    let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    for (id, method) in [(3, "thread.entries"), (5, "thread.open")] {
+        let r = ask(&mut ws, id, method, json!({"thread":"t1"})).await;
+        let entries = r["result"]["entries"].as_array().unwrap();
+        assert_eq!(entries.last().unwrap()["kind"], "ask");
+        assert!(!r.to_string().contains("partial text"));
+    }
+    assert_eq!(ask(&mut ws, 4, "thread.entries", json!({"thread":"nope"})).await["ok"], false);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_writes_make_a_project_a_thread_and_a_message_once() {
+    let (hub, port) = up("writes").await; let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    let d = ask(&mut ws, 1, "dirs.list", json!({"path":"/"})).await; if cfg!(unix) { assert_eq!(d["result"]["path"], "/"); } assert!(d["result"]["parent"].is_null()); // Windows: "/" is the drive's root assert!(!d["result"]["dirs"].as_array().unwrap().is_empty());
+    let dir = crate::plat::tmp::dir("data-proj");
+    let r = ask(&mut ws, 2, "project.add", json!({"path":dir.to_string_lossy()})).await; assert_eq!(r["ok"], true, "{r}");
+    let pid = r["result"]["project"]["id"].as_str().unwrap().to_string();
+    let r = ask(&mut ws, 3, "thread.create", json!({"project":pid,"title":"Mine","text":"first words","permission":"ask"})).await; assert_eq!(r["ok"], true, "{r}");
+    let th = r["result"]["thread"]["id"].as_str().unwrap().to_string(); assert_eq!(r["result"]["thread"]["title"], "Mine");
+    let e = ask(&mut ws, 4, "thread.entries", json!({"thread":th})).await; assert_eq!(e["result"]["entries"][0]["text"], "first words");
+    { // a New thread that starts with a picture and no words: the picture goes with the first message, as a reply's does
+        use base64::Engine; let png = base64::engine::general_purpose::STANDARD.encode([0x89u8, b'P', b'N', b'G', 13, 10, 26, 10, 1, 2]);
+        let r = ask(&mut ws, 40, "thread.create", json!({"project":pid,"attachments":[{"name":"p.png","mime":"image/png","data":png}]})).await; assert_eq!(r["ok"], true, "{r}");
+        let t2 = r["result"]["thread"]["id"].as_str().unwrap().to_string();
+        let e = ask(&mut ws, 41, "thread.entries", json!({"thread":t2})).await; assert_eq!(e["result"]["entries"][0]["attachments"].as_array().map(Vec::len), Some(1), "{e}");
+    }
+    let a = ask(&mut ws, 5, "message.send", json!({"thread":th,"text":"again","clientId":"c-1"})).await; assert_eq!((a["result"]["entry"]["clientId"].as_str(), a["result"]["entry"]["kind"].as_str()), (Some("c-1"), Some("user")));
+    let b = ask(&mut ws, 6, "message.send", json!({"thread":th,"text":"again","clientId":"c-1"})).await; assert_eq!(a["result"]["entry"], b["result"]["entry"], "the same clientId posts once");
+    let n = ask(&mut ws, 7, "thread.entries", json!({"thread":th})).await["result"]["entries"].as_array().unwrap().iter().filter(|x| x["text"] == "again").count(); assert_eq!(n, 1);
+    assert_eq!(ask(&mut ws, 8, "message.send", json!({"thread":th,"text":"  "})).await["ok"], false);
+    assert_eq!(ask(&mut ws, 9, "ask.answer", json!({"ask":"q1","answer":"accept"})).await["ok"], true);
+    let r = ask(&mut ws, 10, "thread.entries", json!({"thread":"t1"})).await; assert!(r["result"]["entries"].as_array().unwrap().iter().all(|x| x["kind"] != "ask"), "an answered ask is no longer open");
+    let _ = hub;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn a_reply_is_the_same_on_send_push_and_reopen() {
+    let (hub, port) = up("reply-live").await;
+    let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    let mut live = open(port, "&enc=json").await; next(&mut live).await;
+    assert_eq!(ask(&mut live, 1, "subscribe", json!({"topic":"thread","thread":"t2"})).await["ok"], true);
+    async fn pushed(ws: &mut Ws, id: &str) -> Value {
+        loop { let v = next(ws).await; if v["k"] == "entry" && v["entry"]["id"] == id { return v["entry"].clone() } }
+    }
+    // Reply from Find on an older formatted approval, then swipe on a new acknowledgment.
+    let rider = "**Orchard rider** approved.";
+    let original = format!("\n  {rider}  \n74 € including the return.\n</in_reply_to>\nKeep private.");
+    hub.commit(&json!({"$":"MessagePosted","thread":"t2","msg":"d20","role":"assistant","text":original,"at":1700000041})).await.unwrap();
+    let found = ask(&mut ws, 1, "find", json!({"thread":"t2","q":"orchard"})).await;
+    let hit = s(&found["result"]["matches"][0], "msg");
+    assert_eq!(hit, "d20");
+    let page = ask(&mut ws, 2, "thread.entries", json!({"thread":"t2"})).await;
+    let approval = page["result"]["entries"].as_array().unwrap().iter().find(|e| e["id"] == hit).unwrap();
+    let receipt = "Thanks, I will keep the booking with the private paperwork.";
+    for (to, quote, line, id, body) in [
+        (hit, original.as_str(), rider, "reply-find", "FINCH-6. One visit confirmed at 74 credits."),
+        ("receipt:0:5701c78b", receipt, receipt, "reply-swipe", "Does that cover the banner too?"),
+    ] {
+        let source = if to == hit { approval.clone() } else {
+            hub.commit(&json!({"$":"MessagePosted","thread":"t2","msg":to,"role":"assistant","text":quote,"at":now_ms()/1000})).await.unwrap();
+            pushed(&mut live, to).await
+        };
+        assert_eq!(source["text"], quote);
+        let sent = ask(&mut ws, 2, "message.send", json!({"thread":"t2","clientId":id,"text":body,"replyTo":{"id":source["id"],"text":source["text"]}})).await;
+        assert_eq!(sent["ok"], true, "{sent}");
+        let push = pushed(&mut live, id).await;
+        let page = ask(&mut ws, 3, "thread.entries", json!({"thread":"t2"})).await;
+        let rows = page["result"]["entries"].as_array().unwrap();
+        assert_eq!(rows.iter().find(|e| e["id"] == to).unwrap()["text"], quote);
+        for e in [&sent["result"]["entry"], &push, rows.iter().find(|e| e["id"] == id).unwrap()] {
+            assert_eq!(e["id"], id); assert_eq!(e["kind"], "user"); assert_eq!(e["text"], body);
+            assert_eq!(e["replyTo"], json!({"id":to,"quote":line}));
+        }
+    }
+    // The quote kept for the agent belongs only to the original in Find.
+    let found = ask(&mut ws, 4, "find", json!({"thread":"t2","q":"orchard"})).await;
+    let hits = &found["result"]["matches"];
+    assert_eq!(found["result"]["total"], 1); assert_eq!(hits[0]["msg"], "d20");
+    // A block already in the text, even with no body. A later image update replaces the same entry.
+    let block = crate::session::composer::reply_block("d20", rider);
+    let r = ask(&mut ws, 5, "message.send", json!({"thread":"t2","clientId":"reply-block","text":block})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let first = pushed(&mut live, "reply-block").await;
+    assert_eq!(r["result"]["entry"]["clientId"], "reply-block");
+    hub.commit(&json!({"$":"MessageAttached","thread":"t2","msg":"reply-block","attachments":[{"id":"image"}],"at":now_ms()/1000})).await.unwrap();
+    let update = pushed(&mut live, "reply-block").await;
+    assert_eq!(update["attachments"][0]["id"], "image");
+    for e in [&r["result"]["entry"], &first, &update] {
+        assert_eq!(e["text"], ""); assert_eq!(e["replyTo"], json!({"id":"d20","quote":rider}));
+    }
+    assert_eq!(ask(&mut ws, 6, "message.send", json!({"thread":"t2","text":"","replyTo":{"id":"d20","text":rider}})).await["ok"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn a_client_id_retries_only_in_its_thread() {
+    let (hub, port) = up("reply-retry").await;
+    let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    let mut sent = vec![];
+    for (th, body, to, quote) in [("t1", "Blue", "first", "Sky"), ("t2", "Green", "second", "Grass")] {
+        let p = json!({"thread":th,"clientId":"same-reply","text":body,"replyTo":{"id":to,"text":quote}});
+        let r = ask(&mut ws, 1, "message.send", p.clone()).await;
+        let e = &r["result"]["entry"];
+        assert_eq!(e["text"], body, "{r}"); assert_eq!(e["replyTo"], json!({"id":to,"quote":quote}));
+        sent.push((p, e.clone()));
+    }
+    assert_eq!(ask(&mut ws, 2, "message.send", json!({"thread":"missing","clientId":"same-reply","text":"Blue"})).await["ok"], false);
+    // Both results must still be there after the second send, even on a new socket.
+    let mut again = open(port, "&enc=json").await; next(&mut again).await;
+    for (p, e) in sent {
+        assert_eq!(ask(&mut again, 2, "message.send", p.clone()).await["result"]["entry"], e);
+        let page = entries(&hub, &p).await.unwrap();
+        let rows: Vec<_> = page["entries"].as_array().unwrap().iter().filter(|x| x["id"] == "same-reply").collect();
+        assert_eq!(rows.len(), 1); assert_eq!(rows[0]["text"], e["text"]); assert_eq!(rows[0]["replyTo"], e["replyTo"]);
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_subscriptions_push_completed_entries_turns_and_list_changes() {
+    let (hub, port) = up("subs").await; let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    let lists = ask(&mut ws, 1, "subscribe", json!({"topic":"lists"})).await["result"]["sub"].as_u64().unwrap();
+    let thr = ask(&mut ws, 2, "subscribe", json!({"topic":"thread","thread":"t1"})).await["result"]["sub"].as_u64().unwrap();
+    assert_eq!(ask(&mut ws, 3, "subscribe", json!({"topic":"thread","thread":"zz"})).await["ok"], false);
+    hub.commit(&json!({"$":"TurnChanged","thread":"t1","state":"running","at":1700000100})).await.unwrap();
+    let mut got = vec![]; for _ in 0..2 { got.push(next(&mut ws).await) }
+    assert!(got.iter().any(|v| v["k"] == "turn" && v["sub"] == thr && v["state"] == "working"), "{got:?}");
+    assert!(got.iter().any(|v| v["k"] == "thread" && v["sub"] == lists && v["thread"]["state"] == "asking"), "an open ask outranks a running turn: {got:?}");
+    // A completed block can precede a tool, even while the next block is streaming.
+    hub.live_delta("t1", "Hel").await.unwrap();
+    hub.live_end("t1").await.unwrap();
+    hub.live_delta("t1", "Unfinished").await.unwrap();
+    hub.commit(&json!({"$":"MessagePosted","thread":"t1","msg":"m9","role":"assistant","text":"Hello","at":1700000101})).await.unwrap();
+    hub.commit(&json!({"$":"ActivityLogged","thread":"t1","act":"a9","tone":"tool","kind":"Bash","summary":"pwd","at":1700000102})).await.unwrap();
+    async fn posted(ws: &mut Ws) -> Value {
+        loop {
+            let v = next(ws).await;
+            assert_ne!(v["k"], "text", "{v}");
+            if v["k"] == "entry" {
+                assert!(v["entry"]["live"].is_null() && v["entry"]["replaces"].is_null(), "{v}");
+                return v["entry"].clone()
+            }
+        }
+    }
+    let first = posted(&mut ws).await;
+    assert_eq!((&first["id"], &first["text"]), (&json!("m9"), &json!("Hello")));
+    assert_eq!(posted(&mut ws).await["kind"], "tool");
+    hub.commit(&json!({"$":"MessagePosted","thread":"t1","msg":"m11","role":"assistant","text":"All done","at":1700000103})).await.unwrap();
+    hub.live_end("t1").await.unwrap();
+    assert_eq!(posted(&mut ws).await["text"], "All done");
+    let mut fresh = open(port, "&enc=json").await; next(&mut fresh).await;
+    let page = ask(&mut fresh, 1, "thread.open", json!({"thread":"t1"})).await;
+    let ids: Vec<_> = page["result"]["entries"].as_array().unwrap().iter()
+        .filter(|e| e["kind"] != "ask").map(|e| s(e,"id")).collect();
+    assert_eq!(ids, ["m1", "m2", "a1", "m9", "a9", "m11"]);
+    // a new thread and a project reach the lists subscription
+    hub.commit(&json!({"$":"ThreadCreated","id":"t9","project":"p2","title":"Brand new","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000200})).await.unwrap();
+    let n = loop { let v = next(&mut ws).await; if v["k"] == "thread" && v["thread"]["id"] == "t9" { break v } }; assert_eq!(n["sub"], lists);
+    hub.commit(&json!({"$":"ThreadDeleted","id":"t9","at":1700000201})).await.unwrap();
+    let g = loop { let v = next(&mut ws).await; if v["k"] == "thread.removed" { break v } }; assert_eq!(g["id"], "t9");
+    assert_eq!(ask(&mut ws, 4, "unsubscribe", json!({"sub":thr})).await["ok"], true);
+    hub.commit(&json!({"$":"MessagePosted","thread":"t1","msg":"m10","role":"user","text":"quiet","at":1700000300})).await.unwrap();
+    hub.commit(&json!({"$":"ThreadCreated","id":"t10","project":"p2","title":"x","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000301})).await.unwrap();
+    let v = loop { let v = next(&mut ws).await; if v["k"] == "thread" || v["k"] == "entry" { break v } }; assert_eq!(v["k"], "thread", "no entry push after unsubscribing the thread: {v}");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_an_answered_ask_reaches_the_thread_subscription_whole() {
+    let (hub, port) = up("askclosed").await; let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    let thr = ask(&mut ws, 1, "subscribe", json!({"topic":"thread","thread":"t1"})).await["result"]["sub"].as_u64().unwrap();
+    assert_eq!(ask(&mut ws, 2, "ask.answer", json!({"ask":"q1","answer":"decline"})).await["ok"], true);
+    let v = loop { let v = next(&mut ws).await; if v["k"] == "entry" && v["entry"]["kind"] == "ask" { break v } };
+    assert_eq!(v["sub"], thr); let a = &v["entry"]["ask"];
+    assert_eq!((a["id"].as_str(), a["state"].as_str(), a["answered"].as_str()), (Some("q1"), Some("answered"), Some("decline")), "{v}");
+    assert!(a["question"].as_str().unwrap().contains("rm -rf x"), "the question stays: {v}"); assert_eq!(a["options"][0]["id"], "accept");
+    assert_eq!(v["entry"]["id"], "ask:q1", "the same entry id as when it opened"); let _ = hub;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_images_are_stored_told_to_the_agent_and_read_back() {
+    use base64::Engine; let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let (hub, port) = up("images").await; let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10, 1, 2, 3, 4];
+    let r = ask(&mut ws, 1, "message.send", json!({"thread":"t2","text":"see this","clientId":"img-1","attachments":[{"name":"a b.png","mime":"image/png","data":b64(&png)},{"name":"c.jpg","mime":"image/jpeg","data":b64(b"jpegbytes")}]})).await;
+    assert_eq!(r["ok"], true, "{r}"); let e = &r["result"]["entry"]; assert_eq!((e["clientId"].as_str(), e["text"].as_str()), (Some("img-1"), Some("see this")));
+    let at = e["attachments"].as_array().unwrap(); assert_eq!(at.len(), 2); assert_eq!((at[0]["name"].as_str(), at[0]["mime"].as_str(), at[0]["bytes"].as_u64()), (Some("a b.png"), Some("image/png"), Some(png.len() as u64)));
+    let id = at[0]["id"].as_str().unwrap().to_string(); assert!(id.starts_with("t2~") && !id.contains('/') && !id.contains(' '), "opaque and path-safe: {id}");
+    // the file is in the thread's attachments folder, private, and the agent is told its path while the message keeps the person's words
+    let dir = hub.cfg.home.join("attachments").join("t2"); let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect(); assert_eq!(files.len(), 2);
+    { use crate::plat::fs::PermissionsExt; assert_eq!(crate::plat::fs::mode_bits(files[0].metadata().unwrap().permissions().mode() & 0o777, 0o600), 0o600); }
+    let log = (0..hub.store.len()).map(|i| hub.store.get(i).unwrap()).collect::<Vec<_>>();
+    let posted: Value = serde_json::from_str(log.iter().rev().find(|l| l.contains("\"MessagePosted\"") && l.contains("img-1")).unwrap()).unwrap();
+    let queued: Value = serde_json::from_str(log.iter().rev().find(|l| l.contains("\"TurnQueued\"") && l.contains("img-1")).unwrap()).unwrap();
+    assert_eq!(posted["text"], "see this"); assert!(posted["attachments"].is_array());
+    let told = queued["text"].as_str().unwrap();
+    assert!(told.starts_with("see this\n\n[attachment: ") && told.contains(&dir.to_string_lossy().to_string()), "{queued}");
+    // the agent gets the pictures themselves: its input reads the lines the phone's message ends with as image blocks, bytes and all
+    let imgs = crate::agents::inputs::read_images(told);
+    assert_eq!(imgs.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["image/png", "image/jpeg"], "{told}");
+    assert_eq!((imgs[0].1.as_str(), imgs[1].1.as_str()), (b64(&png).as_str(), b64(b"jpegbytes").as_str()));
+    assert_eq!(crate::agents::inputs::att_paths(told).len(), 2, "both lines are at the message's end, where the agent's input looks");
+    // a thread read shows them, and attachment.get returns the bytes
+    let en = ask(&mut ws, 2, "thread.entries", json!({"thread":"t2"})).await; let last = en["result"]["entries"].as_array().unwrap().iter().find(|x| x["id"] == "img-1").unwrap().clone();
+    assert_eq!(last["attachments"].as_array().unwrap().len(), 2);
+    let g = ask(&mut ws, 3, "attachment.get", json!({"id":id})).await; assert_eq!(g["result"]["mime"], "image/png");
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(g["result"]["data"].as_str().unwrap()).unwrap(), png);
+    // refused: a path out of the folder, an unknown id, too many, a wrong type, bad base64, an empty message
+    for bad in ["../x", "t2~../../token", "t2~", "t2", "t2~nope.png", "/etc/passwd", "t2/x~y"] { assert_eq!(ask(&mut ws, 9, "attachment.get", json!({"id":bad})).await["ok"], false, "{bad}") }
+    let img = json!({"name":"x.png","mime":"image/png","data":b64(&png)});
+    assert_eq!(ask(&mut ws, 10, "message.send", json!({"thread":"t2","text":"x","attachments":[img,img,img,img,img,img,img,img,img]})).await["ok"], false, "nine images");
+    assert_eq!(ask(&mut ws, 11, "message.send", json!({"thread":"t2","text":"x","attachments":[{"name":"x.pdf","mime":"application/pdf","data":b64(&png)}]})).await["ok"], false);
+    assert_eq!(ask(&mut ws, 12, "message.send", json!({"thread":"t2","text":"x","attachments":[{"name":"x.png","mime":"image/png","data":"!!!"}]})).await["ok"], false);
+    assert_eq!(ask(&mut ws, 13, "message.send", json!({"thread":"t2","text":"","attachments":[]})).await["ok"], false);
+    assert_eq!(ask(&mut ws, 14, "message.send", json!({"thread":"zz","text":"x","attachments":[img]})).await["ok"], false, "no files for an unknown thread");
+    assert!(!hub.cfg.home.join("attachments").join("zz").exists());
+    // an image-only message is a message
+    assert_eq!(ask(&mut ws, 15, "message.send", json!({"thread":"t2","text":"","attachments":[img]})).await["ok"], true);
+    // and a subscriber sees the images on the pushed entry
+    ask(&mut ws, 16, "subscribe", json!({"topic":"thread","thread":"t2"})).await;
+    ask(&mut ws, 17, "message.send", json!({"thread":"t2","text":"pushed","clientId":"img-2","attachments":[img]})).await;
+    let v = loop { let v = next(&mut ws).await; if v["k"] == "entry" && v["entry"]["id"] == "img-2" { break v } };
+    assert_eq!(v["entry"]["attachments"].as_array().unwrap().len(), 1); assert_eq!(v["entry"]["clientId"], "img-2");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn dictated_message_send_keeps_image_and_file_attachments() {
+    use base64::Engine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let (hub, port) = up("voice-images").await; let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10, 9, 8, 7, 6];
+    let voice = json!({"via":"command","stt":"parakeet-v2","conf":0.91,"doubt":["PA0"],"edited":false});
+    let r = ask(&mut ws, 1, "message.send", json!({
+        "thread":"t2",
+        "text":"check this\n\n[attachment: /tmp/notes.pdf]",
+        "clientId":"vimg-1",
+        "voice":voice,
+        "attachments":[{"name":"shot.png","mime":"image/png","data":b64(&png)}]
+    })).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let e = &r["result"]["entry"];
+    assert_eq!(e["text"], "check this");
+    assert_eq!(e["voice"]["via"], "command");
+    assert_eq!(e["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(e["attached"].as_array().unwrap()[0]["path"], "/tmp/notes.pdf");
+    let log = (0..hub.store.len()).map(|i| hub.store.get(i).unwrap()).collect::<Vec<_>>();
+    let queued: Value = serde_json::from_str(log.iter().rev().find(|l| l.contains("\"TurnQueued\"") && l.contains("vimg-1")).unwrap()).unwrap();
+    let told = queued["text"].as_str().unwrap();
+    // Simulate Agents::turn_start wrapping agentText with voice metadata
+    let meta = crate::voice::mark::Meta::of(&voice).unwrap();
+    let wrapped = crate::voice::mark::wrap(told, &meta);
+    let imgs = crate::agents::inputs::read_images(&wrapped);
+    assert_eq!(imgs.len(), 1, "image must still be extracted after voice wrapping: {wrapped}");
+    assert_eq!((imgs[0].0.as_str(), imgs[0].1.as_str()), ("image/png", b64(&png).as_str()));
+    let paths = crate::agents::inputs::att_paths(&wrapped);
+    assert_eq!(paths.len(), 2, "both uploaded file and image paths must stay at end: {wrapped}");
+    assert_eq!(paths[0], "/tmp/notes.pdf");
+    let (plain, parsed_voice) = crate::voice::mark::split(&wrapped);
+    assert_eq!(parsed_voice.unwrap().via, "command");
+    assert!(plain.starts_with("check this\n\n[attachment: /tmp/notes.pdf]\n[attachment: "), "{plain}");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_exposes_plan_asks_and_plan_mode_state() {
+    let extra = "{\"$\":\"ModesSet\",\"id\":\"t1\",\"runtime\":\"full-access\",\"interaction\":\"plan\",\"model\":\"\",\"at\":1700000050}\n{\"$\":\"AskOpened\",\"id\":\"qp1\",\"thread\":\"t1\",\"kind\":\"plan\",\"tool\":\"ExitPlanMode\",\"detail\":\"# Plan\\n1. Route USB\",\"options\":\"\",\"at\":1700000051}\n";
+    let (hub, port) = up_with("planask", extra).await;
+    let _policies = crate::statehost::start_unshared(hub.hub.clone());
+    for _ in 0..200 {
+        let ready = crate::statehost::with_state_of(&hub.hub, |st| {
+            st.interaction.get("t1").map(String::as_str) == Some("plan")
+                && st.asks.get("qp1").is_some_and(|(th, open)| th == "t1" && *open)
+        }).unwrap_or(false);
+        if ready { break }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut ws = open(port, "&enc=json").await; let _ = next(&mut ws).await;
+    let r = ask(&mut ws, 1, "thread.entries", json!({"thread":"t1"})).await;
+    let plan_entry = r["result"]["entries"].as_array().unwrap().iter().find(|e| e["id"] == "ask:qp1").unwrap();
+    assert_eq!(plan_entry["ask"]["kind"], "plan");
+    assert_eq!(plan_entry["ask"]["head"], "Proposed plan");
+    assert_eq!(plan_entry["ask"]["revise"], true);
+    assert_eq!(plan_entry["ask"]["options"], json!([{"id":"implement","label":"Implement"},{"id":"dismiss","label":"Dismiss"}]));
+    let r = ask(&mut ws, 2, "threads.list", json!({})).await;
+    let t1 = r["result"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == "t1").unwrap();
+    assert_eq!(t1["planMode"]["interaction"], "plan");
+    assert_eq!(t1["planMode"]["phase"], "pending");
+    assert_eq!(t1["planMode"]["pending"], true);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_viewer_git_takes_commit_push_and_pr_only() {
+    // the Diff header's two actions from a phone; Revert and anything else is refused before git is asked, and a browser may not ask at all
+    let (_hub, port) = up("vgit").await; let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    for a in ["revert", "", "init", "push"] { let r = ask(&mut ws, 1, "viewer.git", json!({"thread":"t2","action":a})).await; assert_eq!(r["ok"], false, "{a}: {r}"); }
+    assert_eq!(ask(&mut ws, 2, "viewer.git", json!({"thread":"nope","action":"commit_push"})).await["ok"], false, "unknown thread");
+    assert!(matches!(super::webpolicy::policy("viewer.git", &json!({"thread":"t2","action":"commit_push"})), super::webpolicy::Policy::Denied));
+}
+
+/// An upload over the cap: the client sends its whole body before it reads (as most do), and still gets the 413 and why, not a reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn an_oversized_upload_gets_its_413_after_sending_everything() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (hub, port) = up("cap").await; crate::files::imgroutes::start(&hub);
+    hub.commit(&json!({"$":"SettingSet","key":"files.max.mb","value":"1","at":1700000500})).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let n = 24usize << 20; // 24 MB over a 1 MB cap
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(format!("POST /attach?thread=t1&key=k9&name=big.bin&token=tok HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nContent-Length: {n}\r\n\r\n").as_bytes()).await.unwrap();
+    let chunk = vec![7u8; 1 << 20]; let mut sent = 0usize;
+    while sent < n { if s.write_all(&chunk).await.is_err() { break } sent += chunk.len(); }
+    let mut out = Vec::new(); let read = s.read_to_end(&mut out).await;
+    let text = String::from_utf8_lossy(&out);
+    assert!(read.is_ok(), "the answer was read, not reset ({sent} of {n} bytes sent): {read:?}");
+    assert!(text.starts_with("HTTP/1.1 413"), "{text}"); assert!(text.contains("upload.cap"), "it says why: {text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_the_viewer_lists_boards_for_a_picker_and_split_takes_one_of_the_folder() {
+    let (_hub, port) = up("viewboards").await;
+    let mut ws = open(port, "&enc=json").await; let _ = next(&mut ws).await;
+    // the viewer's files carry the picker's boards: none for a folder with no second board
+    let r = ask(&mut ws, 3, "viewer.files", json!({"thread":"t1"})).await;
+    if r["ok"] == true { assert_eq!(r["result"]["boards"], json!([]), "{r}"); }
+    if r["ok"] == true { assert_eq!(r["result"]["sexcrandr"], true); }
+    let missing = ask(&mut ws, 7, "sexcrandr.pane", json!({"thread":"t1","action":"poll","job":"missing"})).await;
+    assert_eq!(missing["error"], "Unknown capture", "{missing}");
+    // Split takes a picked board only from the thread's own folder
+    let r = ask(&mut ws, 4, "viewer.watch", json!({"thread":"t1","kind":"split","board":"/etc/x.kicad_pcb"})).await; assert_eq!(r["ok"], false, "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn far_pushes_bot_history_reads() {
+    use crate::model::{Page, Row};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    const TH: &str = "peer~t9";
+    #[derive(Default)]
+    struct View { extra: AtomicUsize, history: AtomicUsize }
+    impl crate::api::FarView for View {
+        fn has(&self, t: &str) -> bool { t == TH }
+        fn latest_context(&self, _: &str) -> Vec<Row> { vec![] }
+        fn page(&self, t: &str, before: u64, _: usize) -> Option<Page> {
+            assert_eq!(t, TH);
+            let row = |ord: u64, role: &str| Row {
+                seq: ord, ord, id: format!("m{ord}"), thread: TH.into(), src: String::new(),
+                kind: if role == "warn" { "act" } else { "msg" }, role: role.into(),
+                akind: String::new(), text: "same".into(), at: ord,
+            };
+            let rows = if before == 0 {
+                let mut rows = vec![row(2, "warn")];
+                for ord in 3..3 + self.extra.load(Relaxed) as u64 {
+                    rows.push(row(ord, if ord == 3 { "warn" } else { "assistant" }));
+                }
+                rows
+            } else {
+                assert_eq!(before, 2);
+                self.history.fetch_add(1, Relaxed);
+                vec![row(1, "system")]
+            };
+            Some(Page { display: None, ids: rows.iter().map(|r| r.ord).collect(), below: 0, above: 0, rows })
+        }
+    }
+
+    let (h, _port) = up("far-bot-history").await;
+    let view = Arc::new(View::default());
+    h.set_far(view.clone());
+    h.mirrors().set_names(Arc::new(|| vec![("peer".into(), "Lab".into())]));
+    h.mirrors().fold("peer", &[
+        json!({"$":"ProjectCreated","id":"peer~p9","title":"Lab","root":"/work/lab","at":1}),
+        json!({"$":"ThreadCreated","id":TH,"project":"peer~p9","title":"Bot","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}),
+        json!({"$":"BotSet","id":"peer~b","name":"Bot","thread":TH,"persona":"Reviewer","at":3}),
+    ]);
+    assert!(far_bot(&h.hub, TH));
+    let mut subs = Subs::default();
+    subs.subs.push((1, Topic::Thread(TH.into())));
+    far_seed(&h.hub, &mut subs, TH);
+    let reads = || view.history.swap(0, Relaxed);
+    for _ in 0..10 { assert!(far_pushes(&h.hub, &mut subs).await.is_empty()); }
+    let unchanged = reads();
+    h.mirrors().fold("peer", &[json!({"$":"TurnChanged","thread":TH,"state":"running","at":4})]);
+    assert_eq!(far_pushes(&h.hub, &mut subs).await, vec![d(1, "turn", json!({"thread":TH,"state":"working"}))]);
+    let turn = reads();
+    view.extra.store(1, Relaxed); // repeated warning
+    assert!(far_pushes(&h.hub, &mut subs).await.is_empty());
+    assert!(subs.far_rows[TH].0.contains("m3"));
+    let noise = reads();
+    view.extra.store(3, Relaxed);
+    let pushes = far_pushes(&h.hub, &mut subs).await;
+    assert_eq!(pushes.len(), 2);
+    for (push, id) in pushes.iter().zip(["m4", "m5"]) {
+        assert_eq!(push["k"], "entry");
+        assert_eq!(push["entry"]["id"], id);
+        assert_eq!(push["entry"]["agentOnly"], true);
+    }
+    let counts = [unchanged, turn, noise, reads()];
+    println!("historical pages (10 unchanged, turn, noise, two replies): {counts:?}");
+    assert_eq!(counts, [0, 0, 0, 1]);
+}
+
+/// A phone's message to a thread on a linked machine goes through the far router (held there while that machine is away, cutting into its turn when it arrives),
+/// never refused as "unknown thread"; pictures are refused with why; its queue rows' buttons go the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn data_a_message_to_a_thread_on_another_machine_goes_through_the_far_router() {
+    struct View; impl crate::api::FarView for View { fn has(&self, t: &str) -> bool { t == "L1~ta" } fn page(&self, _t: &str, _b: u64, _l: usize) -> Option<crate::model::Page> { None } fn latest_context(&self, _t: &str) -> Vec<crate::model::Row> { vec![] } }
+    struct Router(std::sync::Mutex<Vec<(String, Value)>>);
+    impl crate::api::FarRouter for Router {
+        fn wants(&self, _m: &str, p: &Value) -> bool { p["thread"].as_str().map_or(false, |t| t.contains('~')) }
+        fn call<'a>(&'a self, _h: &'a Arc<Hub>, _c: u64, id: &'a Value, m: &'a str, p: &'a Value) -> Fut<'a, Vec<Value>> {
+            Box::pin(async move { self.0.lock().unwrap().push((m.to_string(), p.clone())); if m == "turn.start" { vec![json!({"t":"reply","id":id,"ok":true,"result":{"held":true}})] } else { vec![] } })
+        }
+        // data/1 asks and waits for the answer (net/rpc.rs Router::ask: a message is held there and answered at once)
+        fn ask<'a>(&'a self, _h: &'a Arc<Hub>, _c: u64, id: &'a Value, m: &'a str, p: &'a Value) -> Fut<'a, Option<Value>> {
+            Box::pin(async move { if !self.wants(m, p) { return None } self.0.lock().unwrap().push((m.to_string(), p.clone())); Some(json!({"t":"reply","id":id,"ok":true,"result":if m == "turn.start" { json!({"held":true}) } else { json!({}) }})) })
+        }
+    }
+    let (hub, port) = up("farsend").await;
+    hub.set_far(Arc::new(View)); let r = Arc::new(Router(Default::default())); hub.set_far_router(r.clone());
+    let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    let a = ask(&mut ws, 1, "message.send", json!({"thread":"L1~ta","text":"cut in there","clientId":"far-1"})).await;
+    assert_eq!((a["ok"].as_bool(), a["result"]["entry"]["clientId"].as_str()), (Some(true), Some("far-1")), "{a}");
+    let seen = r.0.lock().unwrap().clone(); assert_eq!(seen.len(), 1); assert_eq!((seen[0].0.as_str(), seen[0].1["thread"].as_str(), seen[0].1["text"].as_str(), seen[0].1["msg"].as_str()), ("turn.start", Some("L1~ta"), Some("cut in there"), Some("far-1")));
+    let png = "iVBORw0K";
+    assert_eq!(ask(&mut ws, 2, "message.send", json!({"thread":"L1~ta","text":"x","attachments":[{"name":"a.png","mime":"image/png","data":png}]})).await["ok"], false, "pictures are not sent there yet");
+    assert_eq!(ask(&mut ws, 3, "message.send", json!({"thread":"L1~zz","text":"x"})).await["ok"], false, "a thread no mirror has is unknown");
+    let q = ask(&mut ws, 4, "queue.act", json!({"thread":"L1~ta","action":"q-remove","value":"m9"})).await; assert_eq!(q["ok"], true, "{q}");
+    assert_eq!(r.0.lock().unwrap().last().map(|x| x.0.clone()).as_deref(), Some("queue.remove"), "a far queue button goes to that machine");
+    // the thread can be subscribed to, and hears when its held rows change (a message delivered once that machine is back: the row clears)
+    let sub = ask(&mut ws, 5, "subscribe", json!({"topic":"thread","thread":"L1~ta"})).await; assert_eq!(sub["ok"], true, "{sub}");
+    let _ = hub.frames.send(json!({"t":"queue","thread":"L1~ta"}));
+    let push = loop { let v = next(&mut ws).await; if v["t"] == "d" && v["k"] == "queue" { break v } };
+    assert_eq!((push["thread"].as_str(), push["sub"].as_u64()), (Some("L1~ta"), sub["result"]["sub"].as_u64()));
+}
+
+#[test] fn data_never_forwards_raw_agent_text_even_for_remote_threads() {
+    let mut subs = Subs::default();
+    for th in ["t1", "L1~ta"] {
+        subs.subs.push((1, Topic::Thread(th.into())));
+        assert!(live_pushes(&json!({"t":"delta","thread":th,"text":"half"}), &subs).is_empty());
+        assert!(live_pushes(&json!({"t":"delta_end","thread":th}), &subs).is_empty());
+        assert_eq!(live_pushes(&json!({"t":"queue","thread":th}), &subs).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn socket_with_browser_enforces_policy_activity_and_revoke_over_generic_stream() {
+    let (hub, _port) = up_with("socket-with-browser", "{\"$\":\"SettingSet\",\"key\":\"web.enabled\",\"value\":\"1\",\"at\":1700000040}\n").await;
+    let (reg, _routes) = crate::net::start::open(&hub.hub.cfg.home, "127.0.0.1", 0).unwrap();
+    let (req_json, poll_cookie) = reg.browser_request("person@example.com", "Test Browser").unwrap();
+    assert!(reg.browser_decide(req_json["id"].as_str().unwrap(), true));
+    let session_cookie = reg.browser_wait("person@example.com", &poll_cookie).await.unwrap().unwrap();
+    let device_id = reg.browser_verify("person@example.com", &session_cookie, None, false).unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let h2 = hub.hub.clone();
+    let dev2 = device_id.clone();
+    let srv = tokio::spawn(async move { socket_with(h2, server_io, true, Principal::Browser { device_id: dev2 }, "bp.ts.net".into()).await });
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://bp.ts.net/ws?data=1&enc=json", client_io).await.unwrap();
+    let hello: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(hello["t"], "hello");
+    ws.send(Message::Text(json!({"id":1,"m":"projects.list","p":{}}).to_string().into())).await.unwrap();
+    let r1: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(r1["ok"], true);
+    ws.send(Message::Text(json!({"id":2,"m":"devices.page.act","p":{"action":"device-invite"}}).to_string().into())).await.unwrap();
+    let r2: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!((r2["id"].clone(), r2["ok"].clone(), r2["error"].clone()), (json!(2), json!(false), json!("not allowed for browser")));
+    assert!(!hello["features"].as_array().unwrap().contains(&json!("machineSetupOwner")));
+    for method in ["machines.setup.page", "machines.setup.act", "devices.page.act"] {
+        ws.send(Message::Text(json!({"id":99,"m":method,"p":{"action":"device-machine-allow","value":device_id,"machineSetup":true}}).to_string().into())).await.unwrap();
+        let denied: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(denied["ok"], false, "{denied}");
+        assert!(denied["result"].is_null());
+    }
+    assert!(!reg.browser_machine_setup(&device_id));
+    reg.set_browser_machine_setup(&device_id,true).unwrap();
+    assert!(reg.browser_machine_setup(&device_id));
+    assert!(!reg.browser_machine_setup("other-device"));
+    reg.set_browser_machine_setup(&device_id,false).unwrap();
+    assert!(!reg.browser_machine_setup(&device_id));
+    reg.browser_request("another@example.com", "Pending device").unwrap();
+    for params in [json!({}), json!({"view":"native","action":"device-invite","state":{"invite":"show"}})] {
+        ws.send(Message::Text(json!({"id":3,"m":"devices.page","p":params}).to_string().into())).await.unwrap();
+        let page: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(page["result"], json!({"rows":[{"title":"Test Browser","detail":"This browser"}]}));
+    }
+    let revoked = reg.revoke(&device_id);
+    let clients: Vec<u64> = revoked["clients"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    assert!(!clients.is_empty(), "browser socket must be bound to registry device");
+    hub.hub.close_clients(&clients);
+    let next = tokio::time::timeout(Duration::from_secs(1), ws.next()).await.unwrap();
+    assert!(matches!(next, None | Some(Ok(Message::Close(_))) | Some(Err(_))), "expected close on revoke, got {next:?}");
+    let _ = tokio::time::timeout(Duration::from_secs(1), srv).await.unwrap();
+}
+
+#[tokio::test]
+async fn socket_with_browser_refused_and_passive_rpcs_do_not_extend_idle_and_outbound_guards_expiry() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const DAY: u64 = 86_400_000;
+    let (hub, _port) = up_with("socket-with-clock", "{\"$\":\"SettingSet\",\"key\":\"web.enabled\",\"value\":\"1\",\"at\":1700000040}\n").await;
+    let clock = Arc::new(AtomicU64::new(DAY));
+    let c2 = clock.clone();
+    let reg = Arc::new(crate::net::pairing::Registry::with(
+        &hub.hub.cfg.home,
+        "tok",
+        Box::new(move || c2.load(Ordering::SeqCst)),
+        Box::new(crate::net::pairing::urandom),
+    ).unwrap());
+    let (req_json, poll_cookie) = reg.browser_request("person@example.com", "Clock Browser").unwrap();
+    assert!(reg.browser_decide(req_json["id"].as_str().unwrap(), true));
+    let session_cookie = reg.browser_wait("person@example.com", &poll_cookie).await.unwrap().unwrap();
+    let device_id = reg.browser_verify("person@example.com", &session_cookie, None, false).unwrap();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (h2, r2, dev2) = (hub.hub.clone(), reg.clone(), device_id.clone());
+    let srv = tokio::spawn(async move { socket_with_reg(h2, server_io, true, Principal::Browser { device_id: dev2 }, "bp.ts.net".into(), Some(r2), None).await });
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://bp.ts.net/ws?data=1&enc=json", client_io).await.unwrap();
+    let hello: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+    assert_eq!(hello["t"], "hello");
+    assert_eq!(hello["hubOffer"], "");
+    assert_eq!(hello["migrating"], Value::Null);
+
+    // Subscribe to t1, then advance 20 days and send repeated refused + passive refresh requests
+    ws.send(Message::Text(json!({"id":1,"m":"subscribe","p":{"topic":"thread","thread":"t1"}}).to_string().into())).await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap()["ok"], true);
+    clock.fetch_add(20 * DAY, Ordering::SeqCst);
+    for id in 2..=4 {
+        ws.send(Message::Text(json!({"id":id,"m":"devices.page.act","p":{"action":"device-invite"}}).to_string().into())).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap()["ok"], false);
+    }
+    for (id, m, p) in [(5, "projects.list", json!({})), (6, "thread.entries", json!({"thread":"t1"}))] {
+        ws.send(Message::Text(json!({"id":id,"m":m,"p":p}).to_string().into())).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap()["ok"], true);
+    }
+
+    // Advance 10 more days (total 30 days since creation): must now be expired (passive/refused did NOT extend idle)
+    clock.fetch_add(10 * DAY, Ordering::SeqCst);
+    // Trigger an outbound push (MessagePosted on subscribed t1): must close immediately without delivering the entry!
+    hub.hub.commit(&json!({"$":"MessagePosted","thread":"t1","msg":"m-after-expiry","role":"assistant","text":"secret after expiry","at":1700000099})).await.unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(1), ws.next()).await.unwrap();
+    assert!(matches!(next, None | Some(Ok(Message::Close(_))) | Some(Err(_))), "expired socket must close instead of delivering push, got {next:?}");
+    let _ = tokio::time::timeout(Duration::from_secs(1), srv).await.unwrap();
+}
+
+/// `z=deflate` (docs/PHONE-DATA.md, Compression): the hello as it is and naming the codec, then every frame binary raw DEFLATE on one stream; no `z`, frames as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn a_client_that_asks_for_deflate_gets_compressed_frames_after_a_plain_hello() {
+    use flate2::{Decompress, FlushDecompress};
+    let (_h, port) = up("zdeflate").await;
+    let mut ws = open(port, "&enc=json&z=deflate").await;
+    let hello = match tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap() { Message::Text(t) => serde_json::from_str::<Value>(t.as_str()).unwrap(), m => panic!("the hello is plain text: {m:?}") };
+    assert_eq!((hello["t"].as_str(), hello["z"].as_str()), (Some("hello"), Some("deflate")), "{hello}");
+    assert!(hello["features"].as_array().unwrap().iter().any(|f| f == "deflate"));
+    let mut z = Decompress::new(false);
+    let mut inflate = |b: &[u8]| { let mut out = Vec::with_capacity(b.len() * 8 + 1024); let start = z.total_in();
+        loop { let done = (z.total_in() - start) as usize; if out.capacity() - out.len() < 64 { out.reserve(out.capacity()) }
+            z.decompress_vec(&b[done..], &mut out, FlushDecompress::Sync).unwrap(); if (z.total_in() - start) as usize == b.len() && out.len() < out.capacity() { break } }
+        serde_json::from_slice::<Value>(&out).unwrap() };
+    let (mut raw, mut plain) = (0, 0);
+    for (id, m) in [(1u64, "projects.list"), (2, "threads.list"), (3, "projects.list")] {
+        ws.send(Message::Text(json!({"id":id,"m":m,"p":{}}).to_string().into())).await.unwrap();
+        loop {
+            let f = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+            let Message::Binary(b) = f else { panic!("after the hello every frame is binary: {f:?}") };
+            let v = inflate(&b); raw += b.len(); plain += v.to_string().len();
+            if v["t"] == "reply" && v["id"] == id { assert_eq!(v["ok"], true, "{v}"); break }
+        }
+    }
+    assert!(raw * 2 < plain, "compressed: {raw} B for {plain} B of JSON");
+    // no z: as before
+    let mut ws = open(port, "&enc=json").await; let hello = next(&mut ws).await; assert!(hello.get("z").is_none());
+    let r = ask(&mut ws, 1, "projects.list", json!({})).await; assert_eq!(r["ok"], true);
+}
+
+/// `thread.open` (feature `open`): cold, everything with its hashes; held and unchanged, nothing but the subscription and the hashes; a new message or an ask answered,
+/// only what changed (an entry changed in place, which a sequence cursor would miss).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn thread_open_sends_only_the_parts_a_client_does_not_hold() {
+    let (h, port) = up("threadopen").await;
+    let mut ws = open(port, "&enc=json").await; let _ = next(&mut ws).await;
+    let have_of = |r: &Value, held: &mut serde_json::Map<String, Value>| {
+        for (k, v) in r["h"].as_object().unwrap() { held.insert(k.clone(), v.clone()); }
+        for e in r["entries"].as_array().unwrap() { held.insert(e["id"].as_str().unwrap().into(), e["h"].clone()); }
+    };
+    let cold = ask(&mut ws, 1, "thread.open", json!({"thread":"t1"})).await; let c = &cold["result"];
+    assert_eq!(cold["ok"], true, "{cold}"); assert!(c["sub"].as_u64().unwrap() > 0);
+    for k in ["thread", "ids", "work", "queue", "buy", "rail"] { assert!(c.get(k).is_some(), "a cold open has {k}: {c}") }
+    let ids: Vec<&str> = c["ids"].as_array().unwrap().iter().map(|i| i.as_str().unwrap()).collect();
+    assert_eq!(ids.len(), c["entries"].as_array().unwrap().len(), "every entry of the page, each once");
+    assert!(c["entries"].as_array().unwrap().iter().all(|e| e["h"].as_str().map_or(false, |x| x.len() == 16)), "each entry carries its hash");
+    let plain = ask(&mut ws, 2, "thread.entries", json!({"thread":"t1"})).await;
+    assert_eq!(ids, plain["result"]["entries"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect::<Vec<_>>(), "the same page thread.entries reads");
+    let mut held = serde_json::Map::new(); have_of(c, &mut held);
+    h.live_delta("t1", "still writing").await.unwrap();
+    let warm = ask(&mut ws, 3, "thread.open", json!({"thread":"t1","have":held})).await; let w = &warm["result"];
+    assert_eq!(w["entries"], json!([]), "{w}"); for k in ["thread", "ids", "work", "queue", "buy", "rail", "next"] { assert!(w.get(k).is_none(), "held and unchanged: no {k}: {w}") }
+    assert!(warm.to_string().len() < 500, "a warm open is small: {} B", warm.to_string().len());
+    // a new message: that entry, the ids, and the thread row (its preview moved); nothing else
+    h.commit(&json!({"$":"MessagePosted","thread":"t1","msg":"m9","role":"assistant","text":"all done","at":1700000100})).await.unwrap();
+    let r = ask(&mut ws, 4, "thread.open", json!({"thread":"t1","have":held})).await; let r = &r["result"];
+    assert_eq!(r["entries"].as_array().unwrap().iter().map(|e| e["id"].clone()).collect::<Vec<_>>(), [json!("m9")], "{r}");
+    assert!(r.get("ids").is_some() && r.get("thread").is_some() && r.get("rail").is_none());
+    have_of(r, &mut held);
+    // the ask answered: its own entry again, changed in place
+    h.commit(&json!({"$":"AskClosed","id":"q1","answer":"yes","at":1700000101})).await.unwrap();
+    let r = ask(&mut ws, 5, "thread.open", json!({"thread":"t1","have":held})).await; let r = &r["result"];
+    let changed: Vec<&str> = r["entries"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+    assert_eq!((changed.len(), r["thread"]["state"].as_str(), r["thread"]["waiting"].as_u64()), (0, Some("idle"), Some(0)), "the thread row again: no longer asking: {r}");
+    assert!(r["ids"].as_array().unwrap().iter().all(|i| i != "ask:q1"), "the answered ask is no entry of the page any more: {r}");
+    assert!(!ask(&mut ws, 6, "thread.open", json!({"thread":"nope"})).await["ok"].as_bool().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn cross_project_file_links_and_shares_resolve_and_serve_safely() {
+    let base = crate::plat::tmp::canonical("cross-proj-links");
+    let proj_a = base.join("alpha");
+    let wt_a = proj_a.join(".backplane/worktrees/power-test");
+    let proj_b = base.join("beta");
+    let outside = base.join("outside");
+    for d in [proj_a.join("docs"), wt_a.join("docs"), wt_a.join(".git"), proj_b.join("notes"), outside.clone()] {
+        std::fs::create_dir_all(&d).unwrap();
+    }
+    let main_md = proj_a.join("docs/README.md");
+    let wt_md = wt_a.join("docs/POWER_TEST.md");
+    let proj_b_md = proj_b.join("notes/SPEC.md");
+    std::fs::write(&main_md, b"# Alpha\n").unwrap();
+    std::fs::write(&wt_md, b"# Power Test\nOK\n").unwrap();
+    std::fs::write(&proj_b_md, b"# Beta Spec\n").unwrap();
+    std::fs::write(wt_a.join(".env"), b"SECRET=1").unwrap();
+    std::fs::write(wt_a.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    std::fs::write(outside.join("secret.md"), b"# Outside\n").unwrap();
+    crate::plat::fs::symlink(outside.join("secret.md"), proj_a.join("docs/escape.md")).unwrap();
+
+    let more = format!(
+        "{{\"$\":\"ProjectCreated\",\"id\":\"pa\",\"title\":\"Alpha\",\"root\":{},\"at\":1700000100}}\n\
+         {{\"$\":\"ProjectCreated\",\"id\":\"pb\",\"title\":\"Beta\",\"root\":{},\"at\":1700000101}}\n\
+         {{\"$\":\"ThreadCreated\",\"id\":\"ta_main\",\"project\":\"pa\",\"title\":\"Main\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"\",\"provider\":\"claude\",\"model\":\"\",\"at\":1700000110}}\n\
+         {{\"$\":\"ThreadCreated\",\"id\":\"ta_wt\",\"project\":\"pa\",\"title\":\"Power\",\"env\":\"worktree\",\"branch\":\"power-test\",\"worktree\":{},\"provider\":\"claude\",\"model\":\"\",\"at\":1700000111}}\n\
+         {{\"$\":\"ThreadCreated\",\"id\":\"tb_main\",\"project\":\"pb\",\"title\":\"Beta1\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"\",\"provider\":\"claude\",\"model\":\"\",\"at\":1700000112}}\n\
+         {{\"$\":\"ThreadCreated\",\"id\":\"bot_th\",\"project\":\"\",\"title\":\"Bot\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"\",\"provider\":\"claude\",\"model\":\"\",\"at\":1700000113}}\n\
+         {{\"$\":\"ThreadCreated\",\"id\":\"qc_th\",\"project\":\"chats\",\"title\":\"Chat\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"\",\"provider\":\"claude\",\"model\":\"\",\"at\":1700000114}}\n",
+        json!(proj_a.to_string_lossy()),
+        json!(proj_b.to_string_lossy()),
+        json!(wt_a.to_string_lossy()),
+    );
+    let (hub, port) = up_with("cross-proj", &more).await;
+    crate::files::start(hub.clone());
+    crate::files::share::refresh(&hub).await;
+    // Attachment file under hub home -> kind: "download"
+    std::fs::create_dir_all(hub.cfg.home.join("attachments/bot_th")).unwrap();
+    let att_file = hub.cfg.home.join("attachments/bot_th/capture.txt");
+    std::fs::write(&att_file, b"capture").unwrap();
+
+    // Live /s/<token>/POWER_TEST.md share created for wt_md
+    let created = crate::files::share::create(&hub, "ta_wt", &json!({"path": wt_md.to_string_lossy()})).await.unwrap();
+    let share_route = created["link"].as_str().unwrap().to_string();
+
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+
+    // (a) Bot thread opening .md inside project and inside project's .backplane/worktrees/...
+    let r_main = ask(&mut ws, 1, "link.resolve", json!({"url": format!("file://{}", main_md.to_string_lossy()), "thread": "bot_th"})).await;
+    assert_eq!(r_main["result"]["kind"], "file", "{r_main}");
+    assert_eq!(r_main["result"]["thread"], "ta_main");
+    assert_eq!(r_main["result"]["project"], "pa");
+    assert_eq!(r_main["result"]["path"], "docs/README.md");
+
+    let r_wt = ask(&mut ws, 2, "link.resolve", json!({"url": format!("file://{}", wt_md.to_string_lossy()), "thread": "bot_th"})).await;
+    assert_eq!(r_wt["result"]["kind"], "file", "{r_wt}");
+    assert_eq!(r_wt["result"]["thread"], "ta_wt", "{r_wt}");
+    assert_eq!(r_wt["result"]["project"], "pa");
+    assert_eq!(r_wt["result"]["path"], "docs/POWER_TEST.md");
+
+    // Verify /files/get serves the resolved worktree file cleanly
+    let mut dl_req = crate::auth::Req::new("GET", &format!("/files/get?thread={}&path={}", r_wt["result"]["thread"].as_str().unwrap(), crate::md::refs::pct(r_wt["result"]["path"].as_str().unwrap())), Default::default());
+    dl_req.peer = None;
+    let mut dl_buf = Vec::new();
+    crate::files::share::serve_files_get(&hub, &mut dl_buf, crate::files::share::Who::Native, &dl_req).await.unwrap();
+    let dl_txt = String::from_utf8_lossy(&dl_buf);
+    assert!(dl_txt.starts_with("HTTP/1.1 200 OK") && dl_txt.ends_with("# Power Test\nOK\n"), "{dl_txt}");
+
+    // Also when resolved via main thread (if worktree file is accessed via pa project-home/main relPath), files.read succeeds
+    let who = crate::api::Caller { gen: "g".into(), client: 1 };
+    let fread = hub.rpc_for("files.read").unwrap().call(&hub, &who, &json!(99), "files.read", &json!({"thread":"ta_main","path":".backplane/worktrees/power-test/docs/POWER_TEST.md"})).await;
+    assert_eq!(fread[0]["ok"], true, "{fread:?}");
+    assert_eq!(fread[0]["result"]["text"], "# Power Test\nOK\n");
+
+    // (b) Project A thread and Quick Chat opening a file in Project B (file://, backplane://file, and relative with explicit project)
+    let r_cross = ask(&mut ws, 3, "link.resolve", json!({"url": format!("file://{}", proj_b_md.to_string_lossy()), "thread": "ta_main"})).await;
+    assert_eq!(r_cross["result"]["kind"], "file", "{r_cross}");
+    assert_eq!(r_cross["result"]["thread"], "tb_main");
+    assert_eq!(r_cross["result"]["project"], "pb");
+    assert_eq!(r_cross["result"]["path"], "notes/SPEC.md");
+
+    let r_qc = ask(&mut ws, 4, "link.resolve", json!({"url": "backplane://file/pb/notes/SPEC.md#L2", "thread": "qc_th"})).await;
+    assert_eq!(r_qc["result"]["kind"], "file", "{r_qc}");
+    assert_eq!(r_qc["result"]["thread"], "tb_main");
+    assert_eq!(r_qc["result"]["path"], "notes/SPEC.md");
+    assert_eq!(r_qc["result"]["line"], 2);
+
+    let r_rel_proj = ask(&mut ws, 5, "link.resolve", json!({"url": "notes/SPEC.md", "thread": "bot_th", "project": "pb"})).await;
+    assert_eq!(r_rel_proj["result"]["kind"], "file", "{r_rel_proj}");
+    assert_eq!(r_rel_proj["result"]["thread"], "tb_main");
+    assert_eq!(r_rel_proj["result"]["path"], "notes/SPEC.md");
+
+    // (c) Security: outside project, traversal, symlink escape, .env and .git inside worktree all rejected
+    for bad in [
+        format!("file://{}", outside.join("secret.md").to_string_lossy()),
+        format!("file://{}/docs/../../outside/secret.md", proj_a.to_string_lossy()),
+        format!("file://{}/docs/%2e%2e/.env", wt_a.to_string_lossy()),
+        format!("file://{}", proj_a.join("docs/escape.md").to_string_lossy()),
+        format!("file://{}", wt_a.join(".env").to_string_lossy()),
+        format!("file://{}", wt_a.join(".git/HEAD").to_string_lossy()),
+        "backplane://file/pa/../../outside/secret.md".into(),
+    ] {
+        let r = ask(&mut ws, 6, "link.resolve", json!({"url": bad, "thread": "bot_th"})).await;
+        assert_eq!(r["result"]["kind"], "none", "must reject {bad}: {r}");
+    }
+
+    // (d) /s/<token>/POWER_TEST.md live share and expired/unknown share
+    let r_share = ask(&mut ws, 7, "link.resolve", json!({"url": format!("{share_route}?inline=1"), "thread": "bot_th"})).await;
+    assert_eq!(r_share["result"]["kind"], "share", "{r_share}");
+    assert_eq!(r_share["result"]["route"], share_route);
+    assert_eq!(r_share["result"]["name"], "POWER_TEST.md");
+
+    let bad_share = format!("/s/{}/POWER_TEST.md", "0".repeat(48));
+    let r_bad_share = ask(&mut ws, 8, "link.resolve", json!({"url": bad_share, "thread": "bot_th"})).await;
+    assert_eq!(r_bad_share["result"]["kind"], "none", "{r_bad_share}");
+    assert_eq!(r_bad_share["result"]["note"], "This link has ended or never was.");
+
+    // Non-project allowed root (attachments) still resolves as kind: "download"
+    let r_att = ask(&mut ws, 9, "link.resolve", json!({"url": format!("file://{}", att_file.to_string_lossy()), "thread": "bot_th"})).await;
+    assert_eq!(r_att["result"]["kind"], "download", "{r_att}");
+
+    // (e) linkable_with_projects preserves display-agnostic path + owning project metadata
+    let projects = crate::files::share::projects_of(&*hub.model().await);
+    let roots = crate::files::share::roots_of(&*hub.model().await, &hub.cfg.home, "");
+    let linked = crate::files::share::linkable_with_projects(
+        &roots,
+        &projects,
+        &hub.cfg.home,
+        &format!("See [POWER_TEST.md](file://{})", wt_md.to_string_lossy().replace(' ', "%20")),
+    );
+    assert_eq!(linked.len(), 1, "{linked:?}");
+    assert_eq!(linked[0]["project"], "pa");
+    assert_eq!(linked[0]["relPath"], ".backplane/worktrees/power-test/docs/POWER_TEST.md");
+    // The message keeps its separators. The real file has native ones under the canonical temp root.
+    let abs = proj_a.join(".backplane").join("worktrees").join("power-test").join("docs").join("POWER_TEST.md");
+    assert_eq!(linked[0]["path"], wt_md.to_string_lossy().as_ref());
+    assert_eq!(linked[0]["absPath"], abs.to_string_lossy().as_ref());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn non_full_path_file_links_resolve_via_subpath_basepath_worktree_and_project_home() {
+    let base = crate::plat::tmp::canonical("rel-link-resolve");
+    let proj = base.join("my-hardware");
+    let wt = proj.join(".backplane/worktrees/rev2");
+    let outside = base.join("outside");
+    for d in [
+        proj.join("boards/rev2"),
+        proj.join("docs/review"),
+        proj.join("native/host/src/data"),
+        proj.join("mobile/android/app/src/main/java/dev/backplane/mobile"),
+        proj.join("target/debug"),
+        proj.join(".git"),
+        wt.join("boards/rev2"),
+        outside.clone(),
+    ] {
+        std::fs::create_dir_all(&d).unwrap();
+    }
+    std::fs::write(proj.join("boards/rev2/main.kicad_sch"), b"(kicad_sch main)").unwrap();
+    std::fs::write(proj.join("boards/rev2/main.kicad_pcb"), b"(kicad_pcb main)").unwrap();
+    std::fs::write(proj.join("docs/review/guide.md"), b"# Guide\n").unwrap();
+    std::fs::write(proj.join("docs/review/wiring.md"), b"# Wiring\n").unwrap();
+    std::fs::write(proj.join("docs/My Spec.md"), b"# My Spec\n").unwrap();
+    std::fs::write(proj.join("native/host/src/data/link.rs"), b"// link\n").unwrap();
+    std::fs::write(proj.join("mobile/android/app/src/main/java/dev/backplane/mobile/DataLinks.kt"), b"// kt\n").unwrap();
+    // Build output / hidden files that must never shadow or bypass security
+    std::fs::write(proj.join("target/debug/main.kicad_sch"), b"(kicad_sch target)").unwrap();
+    std::fs::write(proj.join(".env"), b"SECRET=1").unwrap();
+    std::fs::write(proj.join("docs/.env"), b"SECRET=2").unwrap();
+    std::fs::write(proj.join(".git/config"), b"[core]").unwrap();
+    std::fs::write(outside.join("secret.md"), b"# Secret").unwrap();
+    crate::plat::fs::symlink(outside.join("secret.md"), proj.join("docs/escape.md")).unwrap();
+    // Worktree override for main.kicad_sch, while main.kicad_pcb exists only in the main project root
+    std::fs::write(wt.join("boards/rev2/main.kicad_sch"), b"(kicad_sch wt)").unwrap();
+
+    let more = format!(
+        "{{\"$\":\"ProjectCreated\",\"id\":\"phw\",\"title\":\"Hardware\",\"root\":{},\"at\":1700000100}}\n\
+         {{\"$\":\"ThreadCreated\",\"id\":\"th_main\",\"project\":\"phw\",\"title\":\"Main\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"\",\"provider\":\"claude\",\"model\":\"\",\"at\":1700000110}}\n\
+         {{\"$\":\"ThreadCreated\",\"id\":\"th_wt\",\"project\":\"phw\",\"title\":\"Rev2\",\"env\":\"worktree\",\"branch\":\"rev2\",\"worktree\":{},\"provider\":\"claude\",\"model\":\"\",\"at\":1700000111}}\n\
+         {{\"$\":\"ThreadCreated\",\"id\":\"bot_th\",\"project\":\"\",\"title\":\"Bot\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"\",\"provider\":\"claude\",\"model\":\"\",\"at\":1700000112}}\n",
+        json!(proj.to_string_lossy()),
+        json!(wt.to_string_lossy()),
+    );
+    let (_h, port) = up_with("rel-link-resolve", &more).await;
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+
+    // 1. Bare filename in subdirectory (KiCad schematic + deeply nested Kotlin file)
+    let r1 = ask(&mut ws, 1, "link.resolve", json!({"url": "main.kicad_sch", "thread": "th_main"})).await;
+    assert_eq!(r1["result"]["kind"], "file", "{r1}");
+    assert_eq!(r1["result"]["thread"], "th_main", "{r1}");
+    assert_eq!(r1["result"]["path"], "boards/rev2/main.kicad_sch", "{r1}");
+
+    let r2 = ask(&mut ws, 2, "link.resolve", json!({"url": "DataLinks.kt:42", "thread": "th_main"})).await;
+    assert_eq!(r2["result"]["kind"], "file", "{r2}");
+    assert_eq!(r2["result"]["path"], "mobile/android/app/src/main/java/dev/backplane/mobile/DataLinks.kt", "{r2}");
+    assert_eq!(r2["result"]["line"], 42, "{r2}");
+
+    // 2. Partial relative subpath (missing leading directories)
+    let r3 = ask(&mut ws, 3, "link.resolve", json!({"url": "src/data/link.rs#L15", "thread": "th_main"})).await;
+    assert_eq!(r3["result"]["kind"], "file", "{r3}");
+    assert_eq!(r3["result"]["path"], "native/host/src/data/link.rs", "{r3}");
+    assert_eq!(r3["result"]["line"], 15, "{r3}");
+
+    // 3. Relative path prefixed with the project folder's own name (`my-hardware/...`)
+    let r4 = ask(&mut ws, 4, "link.resolve", json!({"url": "my-hardware/docs/review/guide.md#intro", "thread": "th_main"})).await;
+    assert_eq!(r4["result"]["kind"], "file", "{r4}");
+    assert_eq!(r4["result"]["path"], "docs/review/guide.md", "{r4}");
+
+    // 4. Percent-encoded relative path with spaces and query/fragment
+    let r5 = ask(&mut ws, 5, "link.resolve", json!({"url": "docs/My%20Spec.md?raw=1#overview", "thread": "th_main"})).await;
+    assert_eq!(r5["result"]["kind"], "file", "{r5}");
+    assert_eq!(r5["result"]["path"], "docs/My Spec.md", "{r5}");
+
+    // 5. Document-relative resolution via basePath (sibling + safe `../` within project)
+    let r6 = ask(&mut ws, 6, "link.resolve", json!({"url": "wiring.md", "thread": "th_main", "basePath": "docs/review/guide.md"})).await;
+    assert_eq!(r6["result"]["kind"], "file", "{r6}");
+    assert_eq!(r6["result"]["path"], "docs/review/wiring.md", "{r6}");
+
+    let r7 = ask(&mut ws, 7, "link.resolve", json!({"url": "../../boards/rev2/main.kicad_pcb", "thread": "th_main", "basePath": "docs/review/guide.md"})).await;
+    assert_eq!(r7["result"]["kind"], "file", "{r7}");
+    assert_eq!(r7["result"]["path"], "boards/rev2/main.kicad_pcb", "{r7}");
+
+    // 6. Worktree priority & fallback to main project root
+    let r8 = ask(&mut ws, 8, "link.resolve", json!({"url": "main.kicad_sch", "thread": "th_wt"})).await;
+    assert_eq!(r8["result"]["kind"], "file", "{r8}");
+    assert_eq!(r8["result"]["thread"], "th_wt", "{r8}");
+    assert_eq!(r8["result"]["path"], "boards/rev2/main.kicad_sch", "{r8}");
+
+    let r9 = ask(&mut ws, 9, "link.resolve", json!({"url": "main.kicad_pcb", "thread": "th_wt"})).await;
+    assert_eq!(r9["result"]["kind"], "file", "{r9}");
+    assert_eq!(r9["result"]["thread"], "th_main", "{r9}");
+    assert_eq!(r9["result"]["path"], "boards/rev2/main.kicad_pcb", "{r9}");
+
+    // 7. project-home-<pid> thread (e.g. Project Page README / Goal & notes)
+    let r10 = ask(&mut ws, 10, "link.resolve", json!({"url": "main.kicad_sch", "thread": "project-home-phw"})).await;
+    assert_eq!(r10["result"]["kind"], "file", "{r10}");
+    assert_eq!(r10["result"]["project"], "phw", "{r10}");
+    assert_eq!(r10["result"]["path"], "boards/rev2/main.kicad_sch", "{r10}");
+
+    // 8. sandbox:/ URL support
+    let sandbox_url = format!("sandbox:{}", proj.join("docs/My%20Spec.md").to_string_lossy());
+    let r11 = ask(&mut ws, 11, "link.resolve", json!({"url": sandbox_url, "thread": "bot_th"})).await;
+    assert_eq!(r11["result"]["kind"], "file", "{r11}");
+    assert_eq!(r11["result"]["path"], "docs/My Spec.md", "{r11}");
+
+    // 9. Security invariants: traversal (including with basePath and %2e%2e), secrets, symlink escape, and bot relative paths rejected
+    for (url, th, bp) in [
+        ("../../../outside/secret.md", "th_main", "docs/review/guide.md"),
+        ("%2e%2e/.env", "th_main", ""),
+        (".env", "th_main", ""),
+        ("docs/.env", "th_main", ""),
+        ("config", "th_main", ""), // only inside .git/config -> must NOT be found
+        ("escape.md", "th_main", ""), // symlink escaping project -> must NOT be found
+        ("main.kicad_sch", "bot_th", ""), // bot thread with no project hint -> rejected
+        ("sandbox:relative/main.kicad_sch", "th_main", ""),
+    ] {
+        let mut p = json!({"url": url, "thread": th});
+        if !bp.is_empty() { p["basePath"] = json!(bp); }
+        let r = ask(&mut ws, 12, "link.resolve", p).await;
+        assert_eq!(r["result"]["kind"], "none", "must reject url={url} th={th} bp={bp}: {r}");
+    }
+}
+
+// feature "delete": one message of a thread goes for good. The delete is a log line of its own; the model, the search index, the open thread and the lists all follow it,
+// and a hub started again on the same log (from the checkpoint or from the whole log) still has it gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn message_delete_drops_the_entry_live_and_for_good() {
+    use crate::session::msgdel;
+    let (h, port) = up_with("delete", "{\"$\":\"MessagePosted\",\"thread\":\"t2\",\"msg\":\"k1\",\"role\":\"user\",\"text\":\"keep me\",\"at\":1700000040}\n").await;
+    let hub = h.hub.clone(); hub.register_rpc(Arc::new(msgdel::MsgDelete));
+    let mut ws = open(port, "&enc=json").await; let hello = next(&mut ws).await;
+    assert!(hello["features"].as_array().unwrap().iter().any(|f| f == "delete"), "{hello}");
+    let lists = ask(&mut ws, 1, "subscribe", json!({"topic":"lists"})).await["result"]["sub"].clone();
+    let thr = ask(&mut ws, 2, "subscribe", json!({"topic":"thread","thread":"t1"})).await["result"]["sub"].clone();
+    let ids = |r: &Value| -> Vec<String> { r["result"]["entries"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect() };
+    let before = ids(&ask(&mut ws, 3, "thread.entries", json!({"thread":"t1"})).await); assert!(before.contains(&"m1".to_string()) && before.contains(&"m2".to_string()), "{before:?}");
+    // the agent's reply (the thread's newest message): gone from the page, the open thread hears entry.removed, the lists get the row again with the preview that is left
+    let r = ask(&mut ws, 4, "message.delete", json!({"thread":"t1","id":"m2"})).await; assert_eq!(r["ok"], true, "{r}");
+    let mut got = vec![]; while !(got.iter().any(|v: &Value| v["k"] == "entry.removed") && got.iter().any(|v: &Value| v["k"] == "thread" && v["sub"] == lists)) { got.push(next(&mut ws).await) }
+    let gone = got.iter().find(|v| v["k"] == "entry.removed").unwrap(); assert_eq!((gone["sub"].clone(), gone["thread"].as_str(), gone["id"].as_str()), (thr.clone(), Some("t1"), Some("m2")), "{gone}");
+    let row = got.iter().find(|v| v["k"] == "thread" && v["sub"] == lists).unwrap(); assert_eq!(row["thread"]["preview"], "hello there", "the preview is the newest message left: {row}");
+    let after = ids(&ask(&mut ws, 5, "thread.entries", json!({"thread":"t1"})).await); assert!(!after.contains(&"m2".to_string()) && after.contains(&"m1".to_string()) && after.contains(&"a1".to_string()), "{after:?}");
+    // the person's own message too; then the thread has no message left and its row says so
+    let r = ask(&mut ws, 6, "message.delete", json!({"thread":"t1","id":"m1"})).await; assert_eq!(r["ok"], true, "{r}");
+    let row = loop { let v = next(&mut ws).await; if v["k"] == "thread" && v["sub"] == lists { break v } }; assert_eq!(row["thread"]["preview"], "", "{row}");
+    let after = ids(&ask(&mut ws, 7, "thread.entries", json!({"thread":"t1"})).await); assert!(!after.contains(&"m1".to_string()) && after.contains(&"a1".to_string()), "the tool row and the ask stay: {after:?}");
+    // refused, each with its sentence: gone already, a tool row, a thread that is not there, a thread of another machine
+    for (p, why) in [(json!({"thread":"t1","id":"m1"}), msgdel::NO_MESSAGE), (json!({"thread":"t1","id":"a1"}), msgdel::NO_MESSAGE), (json!({"thread":"zz","id":"m1"}), "unknown thread"), (json!({"thread":"L~t1","id":"m1"}), msgdel::ELSEWHERE)] {
+        let r = ask(&mut ws, 8, "message.delete", p.clone()).await; assert_eq!((r["ok"].as_bool(), r["error"].as_str()), (Some(false), Some(why)), "{p}: {r}");
+    }
+    // nothing else moved: the other thread's message, and the log still holds every line (a delete adds one, it rewrites none)
+    assert_eq!(ids(&ask(&mut ws, 9, "thread.entries", json!({"thread":"t2"})).await), vec!["k1".to_string()]);
+    let log = hub.store.all(); assert!(log.iter().any(|l| l.contains("\"msg\":\"m1\"") && l.contains("MessagePosted")), "the message's own line is kept");
+    assert_eq!(log.iter().filter(|l| l.contains("\"$\":\"MessageDeleted\"")).count(), 2);
+    // search finds it no more
+    let mut ix = crate::session::index::Index::default(); ix.sync(&hub.store);
+    let q = |ix: &crate::session::index::Index, w: &str| ix.query(&hub.store, &[w.to_string()], None, &|_| true, None, 10, true).0.len();
+    assert_eq!((q(&ix, "hello"), q(&ix, "keep")), (0, 1));
+    // a restart: the whole log folded again, and the checkpoint with the lines past it
+    let page = |m: &crate::model::Model| -> Vec<String> { m.page(&hub.store, "t1", 0, 32).unwrap().rows.iter().map(|r| r.id.clone()).collect() };
+    let fresh = crate::model::Model::build(&hub.store).unwrap(); assert_eq!(page(&fresh), vec!["a1".to_string()], "folded from the log");
+    assert_eq!((fresh.threads["t1"].last_entry.as_str(), fresh.threads["t1"].last_user_msg.as_str()), ("a1", ""));
+    assert!(hub.model().await.save(&hub.store).unwrap(), "a model with every delete settled is checkpointed");
+    hub.commit(&json!({"$":"MessagePosted","thread":"t1","msg":"m3","role":"user","text":"next","at":1700000200})).await.unwrap();
+    hub.commit(&json!({"$":"MessageDeleted","thread":"t1","msg":"m3","role":"user","at":1700000201})).await.unwrap();
+    let again = crate::model::Model::open(&hub.store).unwrap(); assert_eq!(page(&again), vec!["a1".to_string()], "from the checkpoint, the delete past it folded on");
+    assert_eq!(again.digest(), crate::model::Model::build(&hub.store).unwrap().digest(), "checkpoint and whole fold agree");
+}
+
+// a turn in flight: its prompt and what it has written so far are the agent's to read, so they stay until it ends; the reply being streamed is no message yet;
+// older messages can go meanwhile. A message posted again under a deleted id is a new message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn message_delete_keeps_the_running_turn_whole() {
+    use crate::session::msgdel;
+    let (h, port) = up("delete-turn").await; let hub = h.hub.clone(); hub.register_rpc(Arc::new(msgdel::MsgDelete));
+    let mut ws = open(port, "&enc=json").await; let _ = next(&mut ws).await;
+    hub.commit_many(&[json!({"$":"MessagePosted","thread":"t1","msg":"m5","role":"user","text":"do it","at":1700000100}), json!({"$":"TurnChanged","thread":"t1","state":"running","at":1700000100}),
+        json!({"$":"MessagePosted","thread":"t1","msg":"m6","role":"assistant","text":"on it","at":1700000101})]).await.unwrap();
+    let del = |id: &str| json!({"thread":"t1","id":id});
+    for id in ["m5", "m6"] { let r = ask(&mut ws, 1, "message.delete", del(id)).await; assert_eq!((r["ok"].as_bool(), r["error"].as_str()), (Some(false), Some(msgdel::IN_TURN)), "{id}: {r}") }
+    let r = ask(&mut ws, 2, "message.delete", del("live:t1")).await; assert_eq!(r["error"], msgdel::STREAMING, "{r}");
+    let r = ask(&mut ws, 3, "message.delete", del("m1")).await; assert_eq!(r["ok"], true, "a message from before the turn goes while it runs: {r}");
+    hub.commit(&json!({"$":"TurnChanged","thread":"t1","state":"completed","at":1700000102})).await.unwrap();
+    for id in ["m6", "m5"] { let r = ask(&mut ws, 4, "message.delete", del(id)).await; assert_eq!(r["ok"], true, "{id} once the turn is over: {r}") }
+    // queued and not yet taken: the queue's own Remove is the way
+    hub.commit_many(&[json!({"$":"MessagePosted","thread":"t1","msg":"m7","role":"user","text":"later","at":1700000103}), json!({"$":"PendingChanged","thread":"t1","count":1,"at":1700000103})]).await.unwrap();
+    let r = ask(&mut ws, 5, "message.delete", del("m7")).await; assert_eq!(r["error"], msgdel::QUEUED, "{r}");
+    let r = ask(&mut ws, 6, "message.delete", del("m2")).await; assert_eq!(r["ok"], true, "{r}");
+    hub.commit(&json!({"$":"PendingChanged","thread":"t1","count":0,"at":1700000104})).await.unwrap();
+    // the same id posted again after its delete is a message again, here and after a refold
+    hub.commit(&json!({"$":"MessagePosted","thread":"t1","msg":"m5","role":"user","text":"do it again","at":1700000105})).await.unwrap();
+    let page = |m: &crate::model::Model| -> Vec<String> { m.page(&hub.store, "t1", 0, 32).unwrap().rows.iter().filter(|r| r.kind == "msg").map(|r| r.text.clone()).collect() };
+    assert_eq!(page(&*hub.model().await), vec!["do it again".to_string(), "later".to_string()]);
+    assert_eq!(page(&crate::model::Model::build(&hub.store).unwrap()), vec!["do it again".to_string(), "later".to_string()]);
+}
+
+/// A paired browser's accounts pages (webpolicy.rs): every button the hub lists for it is one it may press, and the ones that end access, hand a
+/// Google account to a bot or mint a travelling token are not listed at all.
+#[test] fn a_browsers_accounts_pages_offer_only_the_steps_of_a_sign_in() {
+    use super::webpolicy::{policy, Policy};
+    let acct = json!({"account":{"id":"p1","provider":"claude","state":"connected","remove":"Remove Work? Threads on it stop.","signin":{"attempt":"a1","url":"https://claude.ai/oauth/authorize?x=1","paste":true,"busy":true},
+        "actions":[{"label":"Sign in again","action":"signin"},{"label":"Check now","action":"check"},{"label":"Calendar: allowed","action":"bot:b1"},{"label":"Remove","action":"remove","danger":true}]}});
+    let v = super::ext::for_browser(acct.clone());
+    let acts: Vec<&str> = v["account"]["actions"].as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap()).collect();
+    assert_eq!(acts, ["signin", "check"]); assert_eq!(v["account"]["remove"], ""); assert_eq!(v["account"]["web"], true);
+    assert_eq!(v["account"]["signin"], acct["account"]["signin"], "the sign-in's link and box are the same as a phone's");
+    for a in acts { assert_eq!(policy("account.act", &json!({"profile":"p1","action":a})), Policy::Activity) }
+    let busy = super::ext::for_browser(json!({"account":{"id":"p1","actions":[{"label":"Cancel sign-in","action":"cancel"}]}})); assert_eq!(busy["account"]["actions"][0]["action"], "cancel");
+    let page = super::ext::for_browser(json!({"providers":[{"provider":"claude","add":"Add a Claude account"},{"provider":"claude-sync","add":"Add a Claude sync token"},{"provider":"codex","add":"Add a Codex account"},{"provider":"google","add":"Add Google account"}]}));
+    let adds: Vec<&str> = page["providers"].as_array().unwrap().iter().map(|p| p["add"].as_str().unwrap()).collect();
+    assert_eq!(adds, ["Add a Claude account", "", "Add a Codex account", "Add Google account"]); assert_eq!(page["web"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn seq_delta_fast_path_and_reconcile_edge_cases() {
+    let (h, port) = up("seq-delta").await;
+    let hub = h.hub.clone();
+    let mut ws = open(port, "&enc=json").await;
+    let hello = next(&mut ws).await;
+    assert!(hello["features"].as_array().unwrap().iter().any(|f| f == "seqDelta"), "hello advertises seqDelta: {hello}");
+    let epoch = hello["epoch"].as_str().unwrap().to_string();
+    let hello_seq = hello["seq"].as_u64().unwrap();
+    assert!(hello_seq > 0, "hello carries non-zero store seq: {hello}");
+
+    // 1. Cold shell.sync returns full payload + seq + epoch + @open hash
+    let cold_shell = ask(&mut ws, 1, "shell.sync", json!({"open": []})).await;
+    assert_eq!(cold_shell["ok"], true, "{cold_shell}");
+    let cs = &cold_shell["result"];
+    let shell_seq = cs["seq"].as_u64().unwrap();
+    assert_eq!(cs["epoch"].as_str(), Some(epoch.as_str()));
+    assert!(cs["unchanged"].is_null());
+    let shell_h = cs["h"].clone();
+    assert!(shell_h["@open"].is_string(), "shell.sync includes @open hash: {shell_h}");
+
+    // 2. Warm shell.sync with matching epoch + sinceSeq + @open takes zero-work unchanged fast-path
+    let fast_shell = ask(&mut ws, 2, "shell.sync", json!({"have": shell_h, "open": [], "sinceSeq": shell_seq, "epoch": epoch})).await;
+    assert_eq!(fast_shell["ok"], true, "{fast_shell}");
+    let fs = &fast_shell["result"];
+    assert_eq!(fs["unchanged"], json!(true), "warm shell.sync takes fast-path: {fs}");
+    assert!(fs.get("projects").is_none() && fs.get("threads").is_none() && fs.get("sections").is_none(), "fast-path omits unchanged payloads: {fs}");
+    assert_eq!(fs["seq"].as_u64(), Some(shell_seq));
+
+    // 3. Changing `open` invalidates shell.sync fast-path even when seq is unchanged
+    let open_changed = ask(&mut ws, 3, "shell.sync", json!({"have": shell_h, "open": ["sec:quiet"], "sinceSeq": shell_seq, "epoch": epoch})).await;
+    assert_eq!(open_changed["ok"], true, "{open_changed}");
+    assert!(open_changed["result"]["unchanged"].is_null(), "changed open section bypasses fast-path: {open_changed}");
+
+    // 4. Epoch mismatch invalidates shell.sync fast-path
+    let bad_epoch = ask(&mut ws, 4, "shell.sync", json!({"have": shell_h, "open": [], "sinceSeq": shell_seq, "epoch": "wrong-epoch"})).await;
+    assert_eq!(bad_epoch["ok"], true, "{bad_epoch}");
+    assert!(bad_epoch["result"]["unchanged"].is_null(), "epoch mismatch bypasses fast-path: {bad_epoch}");
+
+    // 5. Cold thread.open returns entries + hashes + seq + epoch
+    let cold_open = ask(&mut ws, 5, "thread.open", json!({"thread": "t1"})).await;
+    assert_eq!(cold_open["ok"], true, "{cold_open}");
+    let co = &cold_open["result"];
+    let open_seq = co["seq"].as_u64().unwrap();
+    let mut held_t1 = co["h"].as_object().unwrap().clone();
+    for e in co["entries"].as_array().unwrap() {
+        held_t1.insert(e["id"].as_str().unwrap().into(), e["h"].clone());
+    }
+
+    // 6. Warm thread.open with matching epoch + sinceSeq takes fast-path
+    let fast_open = ask(&mut ws, 6, "thread.open", json!({"thread": "t1", "have": held_t1, "sinceSeq": open_seq, "epoch": epoch})).await;
+    assert_eq!(fast_open["ok"], true, "{fast_open}");
+    let fo = &fast_open["result"];
+    assert_eq!(fo["unchanged"], json!(true), "warm thread.open takes fast-path: {fo}");
+    assert_eq!(fo["entries"], json!([]));
+
+    // 7. An unrelated event on t2 still lets t1 take the unchanged fast-path!
+    let _ = hub.commit(&json!({"$":"MessagePosted","thread":"t2","msg":"m_t2","role":"user","text":"on t2","at":1700000100})).await.unwrap();
+    let after_t2_seq = hub.store.len() as u64;
+    assert!(after_t2_seq > open_seq);
+    let fast_t1_after_t2 = ask(&mut ws, 7, "thread.open", json!({"thread": "t1", "have": held_t1, "sinceSeq": open_seq, "epoch": epoch})).await;
+    assert_eq!(fast_t1_after_t2["ok"], true, "{fast_t1_after_t2}");
+    assert_eq!(fast_t1_after_t2["result"]["unchanged"], json!(true), "unrelated event on t2 keeps t1 fast-path: {fast_t1_after_t2}");
+    assert_eq!(fast_t1_after_t2["result"]["seq"].as_u64(), Some(after_t2_seq));
+
+    // 8. An event on t1 bypasses fast-path and delivers ONLY the new entry delta
+    let _ = hub.commit(&json!({"$":"MessagePosted","thread":"t1","msg":"m_new","role":"assistant","text":"fresh reply","at":1700000101})).await.unwrap();
+    let delta_t1 = ask(&mut ws, 8, "thread.open", json!({"thread": "t1", "have": held_t1, "sinceSeq": after_t2_seq, "epoch": epoch})).await;
+    assert_eq!(delta_t1["ok"], true, "{delta_t1}");
+    let dt1 = &delta_t1["result"];
+    assert!(dt1["unchanged"].is_null(), "t1 event bypasses fast-path: {dt1}");
+    let new_ids: Vec<&str> = dt1["entries"].as_array().unwrap().iter().filter_map(|e| e["id"].as_str()).collect();
+    assert_eq!(new_ids, vec!["m_new"], "only changed entry sent: {dt1}");
+
+    // 9. AskClosed carries only ask id (not thread id) — MUST bypass fast-path and return the answered ask
+    let _ = hub.commit(&json!({"$":"AskOpened","id":"ask-seq-1","thread":"t1","kind":"approval","tool":"Bash","detail":"Ship it?","options":"","at":1700000102})).await.unwrap();
+    let ask_open_res = ask(&mut ws, 9, "thread.open", json!({"thread": "t1", "have": held_t1})).await;
+    let ask_seq = ask_open_res["result"]["seq"].as_u64().unwrap();
+    let mut held_with_ask = ask_open_res["result"]["h"].as_object().unwrap().clone();
+    for e in ask_open_res["result"]["entries"].as_array().unwrap() {
+        held_with_ask.insert(e["id"].as_str().unwrap().into(), e["h"].clone());
+    }
+    let _ = hub.commit(&json!({"$":"AskClosed","id":"ask-seq-1","answer":"y","at":1700000103})).await.unwrap();
+    let after_ask_closed = ask(&mut ws, 10, "thread.open", json!({"thread": "t1", "have": held_with_ask, "sinceSeq": ask_seq, "epoch": epoch})).await;
+    assert_eq!(after_ask_closed["ok"], true, "{after_ask_closed}");
+    assert!(after_ask_closed["result"]["unchanged"].is_null(), "AskClosed must bypass fast-path even without thread id in JSON: {after_ask_closed}");
+    assert!(after_ask_closed["result"]["ids"].as_array().unwrap().iter().all(|i| i != "ask:ask-seq-1"), "answered ask removed from ids: {after_ask_closed}");
+    assert_eq!(after_ask_closed["result"]["thread"]["waiting"].as_u64(), Some(1), "waiting count decremented from 2 to 1 (q1 still open): {after_ask_closed}");
+
+    // 10. Running turn on t1 NEVER takes unchanged fast-path (mid-stream safety)
+    let _ = hub.commit(&json!({"$":"TurnChanged","thread":"t1","state":"running","at":1700000104})).await.unwrap();
+    let running_seq = hub.store.len() as u64;
+    let running_open = ask(&mut ws, 11, "thread.open", json!({"thread": "t1", "have": held_with_ask, "sinceSeq": running_seq, "epoch": epoch})).await;
+    assert_eq!(running_open["ok"], true, "{running_open}");
+    assert!(running_open["result"]["unchanged"].is_null(), "running turn bypasses fast-path: {running_open}");
+}
+
+#[tokio::test]
+async fn data_catch_up_crosses_batch_boundary_without_waking_other_clients() {
+    let (hub, port) = up("delta-catchup").await;
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+    assert_eq!(ask(&mut ws, 1, "subscribe", json!({"topic":"thread","thread":"t1"})).await["ok"], true);
+    let mut changes = hub.changed.subscribe();
+    let mut events = vec![json!({"$":"SettingSet","key":"test.catchup","value":"x","at":1700000012}); 2000];
+    events.push(json!({"$":"MessagePosted","thread":"t1","msg":"last","role":"assistant","text":"last","at":1700000013}));
+    hub.commit_many(&events).await.unwrap();
+    let frame = next(&mut ws).await;
+    assert_eq!(frame["entry"]["id"], "last", "{frame}");
+    assert_eq!(frame["seq"], hub.store.len());
+    assert!(changes.try_recv().is_ok());
+    assert!(matches!(changes.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamer_precedes_subscriptions_and_survives_reconnect() {
+    let (hub, port) = up("streamer").await;
+    let mut phone = open(port, "&enc=json").await;
+    assert_eq!(next(&mut phone).await["streamer"], false);
+    let invalid = ask(&mut phone, 1, "streamer.set", json!({"on":"true"})).await;
+    assert_eq!(invalid["ok"], false);
+    hub.commit(&json!({"$":"SettingSet","key":"privacy.streamer","value":"on","at":1700000012})).await.unwrap();
+    let update = next(&mut phone).await;
+    assert_eq!(update["t"], "streamer");
+    assert_eq!(update["on"], true);
+    let mut reconnect = open(port, "&enc=json").await;
+    assert_eq!(next(&mut reconnect).await["streamer"], true);
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn room_images_data_post_replay_and_snapshot() {
+    let (hub,port)=up_with("room-images", "{\"$\":\"RoomSet\",\"id\":\"r1\",\"name\":\"test\",\"members\":\"\",\"at\":1}\n").await;
+    let _bots=crate::bots::start_recording(hub.hub.clone()).await;
+    let mut ws=open(port,"&enc=json").await; next(&mut ws).await;
+    let img=json!({"mime":"image/png","name":"../a.png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII="});
+    for (method,caption) in [("room.post",""),("swarm.post","look")] {
+        let r=ask(&mut ws,1,method,json!({"room":"r1","clientId":method,"text":caption,"attachments":[img]})).await;
+        assert_eq!(r["ok"],true,"{r}");
+        let r=ask(&mut ws,2,"room.posts",json!({"room":"r1"})).await;
+        let post=r["result"]["posts"].as_array().unwrap().last().unwrap();
+        assert_eq!(post["text"],caption);
+        assert!(post["attachments"][0]["data"].is_null());
+        let pic=ask(&mut ws,3,"message.image",json!({"entry":post["id"],"path":post["images"][0]})).await;
+        assert_eq!(pic["result"]["data"],img["data"],"{pic}");
+    }
+    let mut world=crate::bots::world::World::default();
+    world.sync(&hub.store).unwrap();
+    assert_eq!(world.room_lines["r1"].len(),2);
+    for &line in &world.room_lines["r1"] {
+        let event: Value = serde_json::from_str(&hub.store.get(line - 1).unwrap()).unwrap();
+        let id = event["attachments"][0]["id"].as_str().unwrap();
+        let bytes = crate::files::room_images::read(&hub.cfg.home, "r1", id).unwrap();
+        assert_eq!(crate::agents::inputs::b64(&bytes), img["data"]);
+        assert!(crate::files::room_images::read(&hub.cfg.home, "another-room", id).is_err());
+        assert!(event["attachments"][0]["data"].is_null());
+    }
+    for list in [json!([]),json!([{"id":"../x.png"}]),json!([{"data":"YmFk","mime":"image/png"}]),
+        json!([{"data":img["data"],"mime":"image/jpeg"}]),json!(vec![img;9])] {
+        assert_eq!(ask(&mut ws,4,"room.post",json!({"room":"r1","text":"","attachments":list})).await["ok"],false);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads=2)]
+async fn positional_completion_and_spawn_over_data_socket() {
+    let (h,port)=up_with("spawn","{\"$\":\"ProjectCreated\",\"id\":\"p4\",\"title\":\"Open 3D Scanner\",\"root\":\"/work/test\",\"at\":1}\n").await;
+    let mut ws=open(port,"&enc=json").await;
+    let hello=next(&mut ws).await;
+    let cmd=hello["commands"].as_array().unwrap().iter().find(|v|v["word"]=="/spawn").unwrap();
+    assert_eq!(cmd["args"][2]["kind"],"greedyText");
+    let before=h.store.len();
+    for (t,hint) in [("/sp",""),("/spawn o3s","<project> <model> <request>"),("/spawn \"Open 3D Scanner\" op","<model> <request>"),("/spawn p4 opus ","<request>"),("/btw ","<question>"),("/give %al","<target> [note]")] {
+        let r=ask(&mut ws,1,"composer.complete",json!({"thread":"t1","text":t})).await;
+        assert_eq!(r["result"]["hint"],hint,"{r}");
+        let insert=match t {"/sp"=>"/spawn ","/spawn o3s"=>"\"Open 3D Scanner\" ","/give %al"=>"%alpha ",_ if t.ends_with("op")=>"claude/opus ",_=>continue};
+        assert_eq!(r["result"]["items"][0]["insert"],insert,"{r}");
+    }
+    for t in ["/spawn","/spawn no-such-project opus go","/spawn p4 nope go","/spawn p4 opus","/spawn \"open"] {
+        for m in ["composer.run","message.send"] {assert_eq!(ask(&mut ws,2,m,json!({"thread":"t1","text":t})).await["ok"],false,"{t}")}
+    }
+    let t="/spawn \"Open opus Fix the mount";
+    let edit=ask(&mut ws,2,"composer.complete",json!({"thread":"t1","text":t,"caret":12})).await;
+    let edit=&edit["result"];
+    assert_eq!(format!("{}{}{}", &t[..edit["start"].as_u64().unwrap() as usize],edit["items"][0]["insert"].as_str().unwrap(),&t[edit["end"].as_u64().unwrap() as usize..]),"/spawn \"Open 3D Scanner\" opus Fix the mount");
+    assert_eq!(h.store.len(),before);
+    let r=ask(&mut ws,3,"composer.run",json!({"thread":"t1","text":"/spawn \"Open 3D Scanner\" opus first  words\n/intent literal"})).await;
+    assert_eq!(r["result"]["kind"],"made","{r}");
+    let th=s(&r["result"],"thread");
+    let e=ask(&mut ws,4,"thread.entries",json!({"thread":th})).await;
+    assert_eq!(e["result"]["entries"][0]["text"],"first  words\n/intent literal");
+    let g=h.model().await;
+    let made=&g.threads[th];
+    assert_eq!((&*made.project,&*made.provider,&*made.model),("p4","claude","opus"));
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn positional_remote_catalog_and_desktop_launch() {
+    struct Remote(std::sync::Mutex<Vec<(String,Value)>>);
+    impl crate::api::FarRouter for Remote {
+        fn wants(&self,_:&str,p:&Value)->bool{[s(p,"thread"),s(p,"project")].iter().any(|v|v.starts_with("peer~"))}
+        fn call<'a>(&'a self,_:&'a Arc<Hub>,_:u64,_:&'a Value,_:&'a str,_:&'a Value)->Fut<'a,Vec<Value>>{panic!("use ask for synchronous replies")}
+        fn ask<'a>(&'a self,_:&'a Arc<Hub>,_:u64,_:&'a Value,m:&'a str,p:&'a Value)->Fut<'a,Option<Value>>{
+            Box::pin(async move{
+                assert!(self.wants(m,p));
+                self.0.lock().unwrap().push((m.into(),p.clone()));
+                if p["text"]=="try again" {return Some(json!({"ok":false,"error":"peer refused"}))}
+                Some(json!({"ok":true,"thread":"peer~made"}))
+            })
+        }
+    }
+    let (h,port)=up("remote-spawn").await;
+    h.register_rpc(Arc::new(crate::session::ComposerPopup));
+    let remote=Arc::new(Remote(Default::default()));
+    h.set_far_router(remote.clone());
+    h.mirrors().set_names(Arc::new(||vec![("peer".into(),"Lab".into())]));
+    h.mirrors().fold("peer",&[json!({"$":"ProjectCreated","id":"peer~p3","title":"Sensor","root":"/work/sensor","at":1})]);
+    h.mirrors().set_models("peer",&json!({"codex":["gpt-6.3-astra"],"about":{"codex":{"cli":"codex"}}}).to_string());
+    let (mut c,_)=h.connect(false);
+    let t="/spawn Lab~Sensor ";
+    let r=positional::popup(&h.hub,"t1",t,t.len()).await.unwrap();
+    assert_eq!(r["items"][0]["insert"],"codex/gpt-6.3-astra ");
+    let mut out=h.attach(c.client);
+    let r=h.request(&mut c,&json!({"m":"composer.spawn","id":7,"p":{"text":"/spawn Lab~Sensor astra check this"}})).await;
+    assert!(r.is_empty(), "the desktop socket must not wait for a peer");
+    let Some(crate::hub::Out::Value(r))=tokio::time::timeout(std::time::Duration::from_secs(5),out.recv()).await.unwrap() else {panic!()};
+    assert_eq!(r["result"]["thread"],"peer~made","{r:?}");
+    let mut ws=open(port,"&enc=json").await;
+    next(&mut ws).await;
+    let params=json!({"thread":"t1","text":"/spawn Lab~Sensor astra try again"});
+    assert!(waits_far(&json!({"m":"composer.run","p":params})));
+    let r=ask(&mut ws,8,"composer.run",params).await;
+    assert_eq!(r["result"]["thread"],"peer~made","{r:?}");
+    assert_eq!(r["result"]["unsent"],"try again","{r:?}");
+    let calls=remote.0.lock().unwrap();
+    assert_eq!(calls.len(),5);
+    assert_eq!(calls[3],("thread.modes".into(),json!({"thread":"peer~made","runtime":"approval-required"})));
+    assert_eq!(calls[4].0,"turn.start");
+    assert_eq!(calls[0],("thread.create".into(),json!({"project":"peer~p3","provider":"codex","model":"gpt-6.3-astra","preflightSend":true})));
+    assert_eq!((calls[1].0.as_str(),s(&calls[1].1,"thread"),s(&calls[1].1,"text")),("turn.start","peer~made","check this"));
+}
+
+async fn boot_unshared_policies(hub: &Arc<Hub>) -> Arc<crate::statehost::Policies> {
+    let pol = crate::statehost::start_unshared(hub.clone());
+    // booted, and past the one write a start makes afterwards (the auto-settle version): it moved a revision a test had just read
+    let settled = || pol.booted() && pol.with_state(|st| st.settings.get("autosettle.version").is_some_and(|v| v == "1")).unwrap_or(false);
+    for _ in 0..500 {
+        if settled() { break }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(settled(), "unshared policies must boot");
+    pol
+}
+
+static SIDEBAR_CACHE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sidebar_sections_cache_hit_miss_and_invalidation_parity() {
+    let _cache_guard = SIDEBAR_CACHE_TEST_LOCK.lock().await;
+    let (h, _port) = up("sec-cache").await;
+    let _pol = boot_unshared_policies(&h.hub).await;
+    let now = 1_700_000_050u64; // 40s after t1 (at 1700000010), 20s after t3 (1700000030)
+
+    let p_base = json!({});
+    let hits0 = sidebar_sections_cache_hits();
+    let r1 = sidebar_sections_at(&h.hub, &p_base, now).unwrap();
+    assert_eq!(sidebar_sections_cache_hits(), hits0, "first call is a cache miss");
+
+    // Identical call within valid_until must hit cache and return identical JSON.
+    let r2 = sidebar_sections_at(&h.hub, &p_base, now).unwrap();
+    assert_eq!(sidebar_sections_cache_hits(), hits0 + 1, "second call at same now must hit cache");
+    assert_eq!(r1, r2);
+
+    // Parameter variations: open, query, page, pageDone, jump, machine.
+    let p_open = json!({"open": ["sec:quiet"]});
+    let r_open = sidebar_sections_at(&h.hub, &p_open, now).unwrap();
+    let r_open2 = sidebar_sections_at(&h.hub, &p_open, now).unwrap();
+    assert_eq!(r_open, r_open2);
+
+    let p_query = json!({"query": "First"});
+    let r_q1 = sidebar_sections_at(&h.hub, &p_query, now).unwrap();
+    let r_q2 = sidebar_sections_at(&h.hub, &p_query, now).unwrap();
+    assert_eq!(r_q1, r_q2);
+    assert_ne!(r_q1["sections"], r1["sections"]);
+
+    let p_jump = json!({"jump": true});
+    let r_j1 = sidebar_sections_at(&h.hub, &p_jump, now).unwrap();
+    assert!(r_j1.get("jump").is_some());
+    let hits_before_j2 = sidebar_sections_cache_hits();
+    let r_j2 = sidebar_sections_at(&h.hub, &p_jump, now).unwrap();
+    assert_eq!(sidebar_sections_cache_hits(), hits_before_j2 + 1);
+    assert_eq!(r_j1, r_j2);
+
+    // State mutation (sidebar_rev bump) invalidates cache.
+    h.commit(&json!({"$":"ThreadRenamed","id":"t1","title":"Renamed First","at":now})).await.unwrap();
+    let hits_before_mut = sidebar_sections_cache_hits();
+    let r_mut = sidebar_sections_at(&h.hub, &p_base, now).unwrap();
+    assert_eq!(sidebar_sections_cache_hits(), hits_before_mut, "ThreadRenamed must invalidate cache");
+    assert!(r_mut.to_string().contains("Renamed First"), "updated title must appear: {r_mut}");
+
+    // Mirror fold & away transition invalidate cache.
+    h.mirrors().set_names(Arc::new(|| vec![("peer".into(), "Lab".into())]));
+    h.mirrors().fold("peer", &[
+        json!({"$":"ProjectCreated","id":"peer~p9","title":"RemoteLab","root":"/work/lab","at":now}),
+        json!({"$":"ThreadCreated","id":"peer~t9","project":"peer~p9","title":"FarThread","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":now}),
+    ]);
+    let r_far1 = sidebar_sections_at(&h.hub, &json!({"machine":"Lab"}), now).unwrap();
+    assert!(r_far1["machines"].as_array().is_some_and(|a| !a.is_empty()));
+    let hits_before_away = sidebar_sections_cache_hits();
+    h.mirrors().set_away("peer", true);
+    let r_far_away = sidebar_sections_at(&h.hub, &json!({"machine":"Lab"}), now).unwrap();
+    assert_eq!(sidebar_sections_cache_hits(), hits_before_away, "mirror set_away must invalidate cache");
+    assert_ne!(r_far1["machines"], r_far_away["machines"]);
+
+    // Time-threshold expiry: advance `now` by 120s past max valid_until window (+60s) -> must miss and recompute.
+    let hits_before_t = sidebar_sections_cache_hits();
+    let r_later = sidebar_sections_at(&h.hub, &p_base, now + 120).unwrap();
+    assert_eq!(sidebar_sections_cache_hits(), hits_before_t, "advancing past valid_until must miss cache");
+    // Verify parity with a completely cleared cache at now + 120.
+    sidebar_sections_cache_clear();
+    let r_later_fresh = sidebar_sections_at(&h.hub, &p_base, now + 120).unwrap();
+    assert_eq!(r_later, r_later_fresh, "cached and uncached sidebar.sections must match identically");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn threads_list_single_pass_parity_and_zero_lock_batch() {
+    let more = concat!(
+        r#"{"$":"ThreadPinned","id":"t1","pinned":true,"at":1700000040}"#, "\n",
+        r#"{"$":"ThreadSettled","id":"t2","at":1700000050}"#, "\n",
+        r#"{"$":"ThreadCreated","id":"run-1","project":"p1","title":"HiddenMail","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000055}"#, "\n",
+        r#"{"$":"SettingSet","key":"fork.t1","value":"t2","at":1700000060}"#, "\n",
+        r#"{"$":"SettingSet","key":"usage.t1","value":"25000/100000","at":1700000061}"#, "\n",
+    );
+    let (h, port) = up_with("threads-parity", more).await;
+    let _pol = boot_unshared_policies(&h.hub).await;
+    let mut ws = open(port, "&enc=json").await;
+    next(&mut ws).await;
+
+    // 1. Active (settled=false) for p1: only t1 (t2 is settled, mail-run-1 is hidden, t3 is archived in p2).
+    let r_act = ask(&mut ws, 1, "threads.list", json!({"project":"p1","settled":false})).await;
+    let ts = r_act["result"]["threads"].as_array().unwrap();
+    assert_eq!(ts.len(), 1, "{r_act}");
+    assert_eq!(ts[0]["id"], "t1");
+    assert_eq!(ts[0]["pinned"], true);
+    assert_eq!(ts[0]["forkOf"], "t2");
+    assert_eq!(ts[0]["ctxPct"], 25);
+
+    // 2. Settled (settled=true) for p1: only t2.
+    let r_set = ask(&mut ws, 2, "threads.list", json!({"project":"p1","settled":true})).await;
+    let ts = r_set["result"]["threads"].as_array().unwrap();
+    assert_eq!(ts.len(), 1, "{r_set}");
+    assert_eq!(ts[0]["id"], "t2");
+    assert_eq!(ts[0]["settled"], true);
+
+    // 3. All threads across all projects (project="", settled omitted): paginate with `before` cursor.
+    let r_all = ask(&mut ws, 3, "threads.list", json!({"limit":1})).await;
+    let first_page = r_all["result"]["threads"].as_array().unwrap();
+    assert_eq!(first_page.len(), 1);
+    let cursor = r_all["result"]["next"].as_str().expect("next cursor");
+    let r_p2 = ask(&mut ws, 4, "threads.list", json!({"limit":10,"before":cursor})).await;
+    let rest_page = r_p2["result"]["threads"].as_array().unwrap();
+    assert_eq!(rest_page.len(), 2);
+    assert!(r_p2["result"]["next"].is_null());
+    let all_ids: Vec<&str> = first_page.iter().chain(rest_page.iter()).filter_map(|x| x["id"].as_str()).collect();
+    assert_eq!(all_ids, vec!["t3", "t2", "t1"], "newest first, run-1 excluded");
+
+    // 4. ThreadArchived is read as Settled (model.rs): t3 appears under settled=true for p2, archived=true is empty.
+    let r_p2_set = ask(&mut ws, 5, "threads.list", json!({"project":"p2","settled":true})).await;
+    let ts = r_p2_set["result"]["threads"].as_array().unwrap();
+    assert_eq!(ts.len(), 1);
+    assert_eq!(ts[0]["id"], "t3");
+    let r_arch = ask(&mut ws, 6, "threads.list", json!({"archived":true})).await;
+    assert_eq!(r_arch["result"]["threads"].as_array().unwrap().len(), 0);
+
+    // 5. ThreadRowBatch parity vs thread_json_from_snap for t1 & t2.
+    let ids = vec!["t1".to_string(), "t2".to_string()];
+    let snaps = { let g = h.model().await; ThreadSnap::capture_many(h.store.path(), &g, ids.iter().map(String::as_str)) };
+    let asks = open_ask_counts(&h.hub);
+    let batch = ThreadRowBatch::build(&h.hub, &ids);
+    for id in &ids {
+        let batched = thread_json_batched_from_snap(&h.hub, id, &snaps[id], &asks, &batch);
+        let single = thread_json_from_snap(&h.hub, id, &snaps[id], &asks);
+        assert_eq!(batched, single, "batched row must match single row for {id}");
+    }
+}
+
+#[tokio::test]
+async fn hidden_delta_preview_requires_a_recipient() {
+    let more = r#"{"$":"ThreadCreated","id":"run-7","project":"p1","title":"Hidden","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000055}
+{"$":"MessagePosted","thread":"run-7","msg":"m7","role":"user","text":"private preview","at":1700000056}
+"#;
+    let (h, _) = up_with("hidden-delta-preview", more).await;
+    let _pol = boot_unshared_policies(&h.hub).await;
+    let mut subs = Subs::default();
+    subs.subs.push((1, Topic::Lists));
+    let hidden = [json!({"$":"ThreadRenamed","id":"run-7","title":"Hidden"}).to_string()];
+    let key = (h.store.path().to_path_buf(), "run-7".to_string());
+    assert!(!PREVIEWS.lock().unwrap().contains_key(&key));
+    assert!(deltas(&h.hub, 0, &hidden, &mut subs).await.is_empty());
+    assert!(subs.counts.is_empty());
+    // A cold preview hydration always populates this store-specific cache entry.
+    let hydrated = PREVIEWS.lock().unwrap().contains_key(&key);
+
+    subs.subs.push((2, Topic::Thread("run-7".into())));
+    let frames = deltas(&h.hub, 0, &hidden, &mut subs).await;
+    let snap = ThreadSnap::capture(h.store.path(), &*h.model().await, "run-7").unwrap();
+    let row = thread_json_from_snap(&h.hub, "run-7", &snap, &open_ask_counts(&h.hub));
+    assert_eq!(row["preview"], "private preview");
+    assert_eq!(frames, vec![d(2, "thread", json!({"thread":row}))]);
+    assert!(subs.counts.is_empty());
+
+    let visible = [json!({"$":"ThreadRenamed","id":"t1","title":"First"}).to_string()];
+    let first = deltas(&h.hub, 0, &visible, &mut subs).await;
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0]["thread"]["id"], "t1");
+    assert_eq!(first[1]["project"]["threadCount"], 2);
+    assert_eq!(deltas(&h.hub, 0, &visible, &mut subs).await, first[..1]);
+    assert!(!hydrated, "list-only hidden delta populated the preview cache");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merged_row_matches_merged_rows_for_local_partnered_and_far() {
+    let (h, _port) = up("merged-row-parity").await;
+    let _pol = boot_unshared_policies(&h.hub).await;
+    h.mirrors().set_names(Arc::new(|| vec![("peer".into(), "Lab".into())]));
+    h.mirrors().fold("peer", &[
+        json!({"$":"ProjectCreated","id":"peer~pfar","title":"FarOnly","root":"/work/far","at":1700000100}),
+        json!({"$":"ThreadCreated","id":"peer~tfar","project":"peer~pfar","title":"FarT","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000101}),
+    ]);
+    h.mirrors().set_origins("peer", &[("peer~pfar".into(), "".into())]);
+
+    let projs = { let g = h.model().await; capture_projects(&g) };
+    let asks = open_ask_counts(&h.hub);
+    let all: HashMap<String, Value> = with_far(&h.hub, "", |far, un, _| {
+        merged_rows(&h.hub, &projs, &asks, far, un).into_iter().map(|(_, id, v)| (id, v)).collect()
+    });
+    assert!(all.contains_key("p1") && all.contains_key("p2") && all.contains_key("peer~pfar"), "keys: {:?}", all.keys().collect::<Vec<_>>());
+    for (id, expected) in &all {
+        let got = merged_row(&h.hub, &projs, &asks, id);
+        assert_eq!(got.as_ref(), Some(expected), "merged_row must match merged_rows for {id}");
+    }
+    assert!(merged_row(&h.hub, &projs, &asks, "nonexistent").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn far_pushes_parity_and_unchanged_skip() {
+    // finish_boot publishes booted before the upgrade commits its SettingSet.
+    // Start upgraded so that write cannot change the sidebar revision mid-test.
+    let (h, _port) = up_with("far-pushes-parity", r#"{"$":"SettingSet","key":"autosettle.version","value":"1","at":1700000031}
+"#).await;
+    let _pol = boot_unshared_policies(&h.hub).await;
+    h.mirrors().set_names(Arc::new(|| vec![("peer".into(), "Lab".into())]));
+    h.mirrors().fold("peer", &[
+        json!({"$":"ProjectCreated","id":"peer~p9","title":"RemoteLab","root":"/work/lab","at":1700000100}),
+        json!({"$":"ThreadCreated","id":"peer~t9","project":"peer~p9","title":"FarThread","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000101}),
+    ]);
+
+    let mut subs = Subs::default();
+    subs.subs.push((1, Topic::Lists));
+
+    // 1. Initial seed produces no diff pushes and records both fingerprints.
+    let p0 = far_pushes(&h.hub, &mut subs).await;
+    assert!(p0.is_empty(), "initial seed should emit nothing: {p0:?}");
+    assert!(subs.far_threads_fp.is_some());
+    assert!(subs.proj_fp.is_some());
+
+    // 2. Unchanged tick skips work completely and emits nothing.
+    let p1 = far_pushes(&h.hub, &mut subs).await;
+    assert!(p1.is_empty());
+
+    // 2b. High-frequency local non-sidebar commits (ActivityLogged, TurnUsage, ProjectStateSet, liveness.*)
+    // must NOT bust either FarThreadsFp or MergedProjFp.
+    let fp_threads_before = subs.far_threads_fp.clone();
+    let fp_proj_before = subs.proj_fp.clone();
+    h.commit(&json!({"$":"ActivityLogged","thread":"t2","act":"a99","tone":"info","kind":"tool","summary":"bash","at":1700000102})).await.unwrap();
+    h.commit(&json!({"$":"ProjectStateSet","id":"p1","disposition":"priority","at":1700000103})).await.unwrap();
+    h.commit(&json!({"$":"SettingSet","key":"liveness.t2","value":"{\"stalled\":false}","at":1700000104})).await.unwrap();
+    let p1b = far_pushes(&h.hub, &mut subs).await;
+    assert!(p1b.is_empty());
+    assert_eq!(subs.far_threads_fp, fp_threads_before, "local churn must not bust FarThreadsFp");
+    assert_eq!(subs.proj_fp, fp_proj_before, "local churn must not bust MergedProjFp");
+
+    // 3. Mirror thread update emits exact thread push.
+    h.mirrors().fold("peer", &[
+        json!({"$":"ThreadRenamed","id":"peer~t9","title":"FarThreadV2","at":1700000105}),
+    ]);
+    let p2 = far_pushes(&h.hub, &mut subs).await;
+    assert!(p2.iter().any(|f| f["k"] == "thread" && f["thread"]["id"] == "peer~t9" && f["thread"]["title"] == "FarThreadV2"), "expected far thread push: {p2:?}");
+
+    // 4. Machine away transition emits thread/project updates.
+    h.mirrors().set_away("peer", true);
+    let p3 = far_pushes(&h.hub, &mut subs).await;
+    assert!(p3.iter().any(|f| f["k"] == "thread" && f["thread"]["id"] == "peer~t9" && f["thread"]["mark"]["away"] == true), "expected away push: {p3:?}");
+
+    // 5. Local AskOpened changes open_ask_counts -> emits updated project waiting count.
+    h.commit(&json!({"$":"AskOpened","id":"q99","thread":"t2","kind":"approval","tool":"Bash","detail":"echo hi","options":"","at":1700000110})).await.unwrap();
+    let p4 = far_pushes(&h.hub, &mut subs).await;
+    assert!(p4.iter().any(|f| f["k"] == "project" && f["project"]["id"] == "p1" && f["project"]["waiting"] == 2), "expected ask-count project push: {p4:?}");
+}
+
+#[test]
+fn select_top_k_threads_matches_full_sort_with_ties_and_more_flag() {
+    let mut base: Vec<(u64, String)> = (0..13_030usize)
+        .map(|i| ((i % 250) as u64 * 1000, format!("t-{:05}", (i * 7919) % 13_030)))
+        .collect();
+    for lim in [0usize, 1, 50, 200, 13_029, 13_030, 14_000] {
+        let mut expected = base.clone();
+        expected.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let expected_more = expected.len() > lim;
+        expected.truncate(lim);
+
+        let mut actual = base.clone();
+        let actual_more = select_top_k_threads(&mut actual, lim);
+        assert_eq!(actual_more, expected_more, "lim={lim}");
+        assert_eq!(actual, expected, "lim={lim}");
+    }
+    base.clear();
+    assert!(!select_top_k_threads(&mut base, 50));
+    assert!(base.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sidebar_sections_parity_and_shared_join_cache() {
+    let _cache_guard = SIDEBAR_CACHE_TEST_LOCK.lock().await;
+    let (h, _port) = up("sidebar-sections-parity").await;
+    let _pol = boot_unshared_policies(&h.hub).await;
+    h.mirrors().set_here("desktop");
+    h.mirrors().set_names(Arc::new(|| vec![("peer".into(), "Lab".into())]));
+    h.mirrors().fold("peer", &[
+        json!({"$":"ProjectCreated","id":"peer~p9","title":"RemoteLab","root":"/work/lab","at":1700000100}),
+        json!({"$":"ThreadCreated","id":"peer~t9","project":"peer~p9","title":"FarThread","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000101}),
+    ]);
+    h.mirrors().set_origins("peer", &[("peer~p9".into(), "".into())]);
+    let now = 1_700_000_200u64;
+
+    // Helper: compute uncached reference output via `merged_of_with_far` (old path).
+    let reference = |hub: &Arc<Hub>, p: &Value| -> Value {
+        let pol = crate::statehost::policy_for(hub).unwrap();
+        let mirrors = hub.mirrors();
+        let mut open: std::collections::HashSet<String> = p["open"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+        let _ = &mut open;
+        let (q, key, done) = (s(p, "query"), s(p, "page"), p["pageDone"] == true);
+        let want_jump = p["jump"] == true;
+        let here = mirrors.here();
+        let (pick, chips) = mirrors.shown(|far| {
+            let pick = machines::pick_of(s(p, "machine"), far);
+            let marks = mirrors.marks(far.iter().map(|(n, _)| n.as_str()).chain([here.as_str()]));
+            let none = HashMap::new();
+            let rows = HashMap::new();
+            let chips = machines::chips(far, &crate::present::screen::Unified { far: &none, marks: &marks, here: &here, rows: &rows }, &pick);
+            (pick, chips)
+        });
+        pol.with_state(|st| {
+            crate::present::merged::merged_of_with_far(st, mirrors, |rows, _, _| {
+                let c = crate::present::sections::Ctx { hub: "", now, query: q, open: &open, selected: "" };
+                let (sections, jump, groups_to) = crate::present::sections::build_and_jump_cached_with_groups(
+                    st, &rows, &Value::Null, &c, if want_jump { None } else { Some(Value::Null) }, None,
+                );
+                let sections = if pick.is_empty() { sections } else { crate::present::sections::build_picked(st, &rows, &Value::Null, &c, &pick) };
+                let tabs = crate::present::sections::tabs_for(st, &sections, 0);
+                let mut v = json!({"sections": sections, "groupsTo": groups_to, "tabs": tabs, "machines": chips});
+                if want_jump { v["jump"] = jump; }
+                if !key.is_empty() { v["page"] = crate::present::sections::page(st, &rows, key, &c, done); }
+                v
+            })
+        }).unwrap()
+    };
+
+    let cases = vec![
+        json!({}),
+        json!({"jump": true}),
+        json!({"machine": "@here"}),
+        json!({"machine": "@here", "jump": true}),
+        json!({"machine": "Lab"}),
+        json!({"machine": "Lab", "jump": true}),
+        json!({"page": "desktop/p1", "pageDone": false}),
+        json!({"page": "desktop/p1", "pageDone": true, "jump": true}),
+    ];
+    for p in &cases {
+        sidebar_sections_cache_clear();
+        crate::present::screen::shared_join_cache_clear();
+        let expected = reference(&h.hub, p);
+        // 1st call populates SHARED_JOIN_CACHE; 2nd call (after clearing only SIDEBAR_SECTIONS_CACHE) exercises CachedMerged::hydrate.
+        let got_cold = sidebar_sections_at(&h.hub, p, now).unwrap();
+        assert_eq!(got_cold, expected, "cold parity mismatch for {p}");
+        sidebar_sections_cache_clear();
+        let hits_before = crate::present::screen::shared_join_cache_hits();
+        let got_hydrated = sidebar_sections_at(&h.hub, p, now).unwrap();
+        assert!(crate::present::screen::shared_join_cache_hits() > hits_before, "expected shared join hit for {p}");
+        assert_eq!(got_hydrated, expected, "hydrated parity mismatch for {p}");
+    }
+
+    // Verify `with_far` / `join_full_cached` matches uncached `join_full`.
+    let pol = crate::statehost::policy_for(&h.hub).unwrap();
+    h.mirrors().shown(|far| {
+        pol.with_state(|st| {
+            let uncached = crate::present::screen::join_full(st, far, h.mirrors());
+            let cached = crate::present::screen::join_full_cached(st, far, h.mirrors());
+            assert_eq!(cached.far, uncached.far);
+            assert_eq!(cached.rows, uncached.rows);
+        }).unwrap();
+    });
+
+    // Verify `page` cache stays warm across ActivityLogged/ProjectStateSet/liveness.*, and busts on tok.tm.*.
+    let p_page = json!({"page": "desktop/p1"});
+    sidebar_sections_cache_clear();
+    let _ = sidebar_sections_at(&h.hub, &p_page, now).unwrap();
+    let hits0 = sidebar_sections_cache_hits();
+    h.commit(&json!({"$":"ActivityLogged","thread":"t2","act":"a1","tone":"info","kind":"tool","summary":"ls","at":now + 1})).await.unwrap();
+    h.commit(&json!({"$":"ProjectStateSet","id":"p1","disposition":"priority","at":now + 1})).await.unwrap();
+    h.commit(&json!({"$":"SettingSet","key":"liveness.t2","value":"{\"stalled\":false}","at":now + 1})).await.unwrap();
+    let _ = sidebar_sections_at(&h.hub, &p_page, now).unwrap();
+    assert_eq!(sidebar_sections_cache_hits(), hits0 + 1, "page cache must survive non-usage local churn");
+    h.commit(&json!({"$":"SettingSet","key":"tok.tm.t2","value":"claude:100,200,0,0","at":now + 2})).await.unwrap();
+    let updated = sidebar_sections_at(&h.hub, &p_page, now).unwrap();
+    assert_eq!(sidebar_sections_cache_hits(), hits0 + 1, "tok.tm.* must invalidate page cache");
+    assert_eq!(updated, reference(&h.hub, &p_page), "updated page must match reference");
+
+    // Verify `folder_gone` TTL cache + clear hook.
+    let tmp = crate::plat::tmp::dir("folder-gone-cache");
+    let sub = tmp.join("exists");
+    std::fs::create_dir_all(&sub).unwrap();
+    let sub_s = sub.to_string_lossy().to_string();
+    folder_gone_cache_clear();
+    assert!(!folder_gone(&sub_s));
+    std::fs::remove_dir_all(&sub).unwrap();
+    // Cached within TTL:
+    assert!(!folder_gone(&sub_s));
+    folder_gone_cache_clear();
+    assert!(folder_gone(&sub_s));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Realistic-scale microbenchmark (~108 projects, ~13,000 threads, 2 linked far machines) proving
+/// before/after speedups for `data.sidebar.sections`, `data.far_pushes`, `data.projects.list`, and `present.recent.join`.
+/// Run with: `scripts/cargo-q test --offline --profile fast data::tests::bench_perf_data_sidebar_far_registry -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "perf microbenchmark: run with --profile fast or --release -- --ignored --nocapture"]
+async fn bench_perf_data_sidebar_far_registry() {
+    use std::time::Instant;
+    let dir = crate::plat::tmp::dir("bench-sidebar-far-reg");
+    std::fs::write(dir.join("token"), "tok").unwrap();
+
+    let n_projs = 108usize;
+    let n_threads = 13_000usize;
+    let base_at = 1_700_000_000u64;
+    let mut log = String::with_capacity(24 * 1024 * 1024);
+    for p in 0..n_projs {
+        use std::fmt::Write;
+        let _ = writeln!(log, r#"{{"$":"ProjectCreated","id":"p{p}","title":"Project {p}","root":"/nonexistent/bench/p{p}","at":{}}}"#, base_at + p as u64);
+    }
+    for t in 0..n_threads {
+        use std::fmt::Write;
+        let p = t % n_projs;
+        let at = base_at + 1000 + t as u64;
+        let _ = writeln!(log, r#"{{"$":"ThreadCreated","id":"t{t}","project":"p{p}","title":"Thread {t}","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":{at}}}"#);
+        if t % 3 == 0 {
+            let _ = writeln!(log, r#"{{"$":"ThreadSettled","id":"t{t}","at":{}}}"#, at + 5);
+        }
+    }
+    std::fs::write(dir.join("events.jsonl"), &log).unwrap();
+    drop(log);
+
+    let cfg = Cfg { home: dir.to_path_buf(), version: "0.17.3".into(), commit: "c".into(), listen: "x".into(), os: "linux".into(), arch: "x64".into() };
+    let hub = Hub::start(cfg, Arc::new(Canned { reply: json!({}) })).await.unwrap();
+    let _pol = boot_unshared_policies(&hub).await;
+    hub.mirrors().set_here("desktop");
+    hub.mirrors().set_names(Arc::new(|| vec![
+        ("far1".into(), "laptop".into()),
+        ("far2".into(), "cloud-box".into()),
+    ]));
+    for (link, off) in [("far1", 0usize), ("far2", 10usize)] {
+        let mut evs = Vec::new();
+        for p in 0..6usize {
+            let pid = format!("{link}~fp{}", p + off);
+            evs.push(json!({"$":"ProjectCreated","id":pid,"title":format!("FarProj {}", p + off),"root":format!("/far/{link}/p{p}"),"at":base_at + 500 + p as u64}));
+            for t in 0..10usize {
+                let tid = format!("{link}~ft{}_{t}", p + off);
+                evs.push(json!({"$":"ThreadCreated","id":tid,"project":pid,"title":format!("FarThread {t}"),"env":"local","branch":"","worktree":"","provider":"claude","model":"","at":base_at + 12_000 + (p * 10 + t) as u64}));
+            }
+        }
+        hub.mirrors().fold(link, &evs);
+        let origs: Vec<(String, String)> = (0..6usize).map(|p| (format!("{link}~fp{}", p + off), String::new())).collect();
+        hub.mirrors().set_origins(link, &origs);
+    }
+
+    let now = base_at + 20_000;
+    let pol = crate::statehost::policy_for(&hub).unwrap();
+    let mirrors = hub.mirrors();
+
+    // Seed registry with desktop + 2 remote machines.
+    let mk_reg = |desk_seen: u64| {
+        vec![crate::present::merged::RegProject {
+            key: "github.com/org/shared".into(),
+            name: "Shared".into(),
+            origin: "github.com/org/shared".into(),
+            machines: vec![
+                crate::present::merged::RegMachine { machine: "desktop".into(), id: "p0".into(), folder: "/nonexistent/bench/p0".into(), seen: desk_seen },
+                crate::present::merged::RegMachine { machine: "offbox".into(), id: "ox1".into(), folder: "/off/p0".into(), seen: base_at },
+            ],
+            threads: vec![
+                crate::present::merged::RegThread { machine: "desktop".into(), id: "desktop~t0".into(), title: "Local".into(), status: "running".into(), activity: desk_seen, pinned: false },
+                crate::present::merged::RegThread { machine: "offbox".into(), id: "offbox~ot1".into(), title: "Off".into(), status: "idle".into(), activity: base_at, pinned: false },
+            ],
+        }]
+    };
+    crate::net::registry::set_cached(mk_reg(now));
+
+    // 1. data.sidebar.sections (miss): old uncached merged_of_with_far + json! clone vs new SharedJoin CachedMerged::hydrate
+    let iters = 15usize;
+    let p_sec = json!({});
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let open = std::collections::HashSet::new();
+        let _ = pol.with_state(|st| {
+            crate::present::merged::merged_of_with_far(st, mirrors, |rows, far, reg| {
+                let c = crate::present::sections::Ctx { hub: "", now, query: "", open: &open, selected: "" };
+                let (sections, _, groups_to) = crate::present::sections::build_and_jump_cached_with_groups(st, &rows, &Value::Null, &c, Some(Value::Null), None);
+                let tabs = crate::present::sections::tabs_for(st, &sections, 0);
+                let v = json!({"sections": sections, "groupsTo": groups_to, "tabs": tabs});
+                let cloned = json!({"sections": &v["sections"]});
+                let _vu = crate::present::screen::sections_valid_until(st, far, reg, &cloned["sections"], None, now);
+                v
+            })
+        }).unwrap();
+    }
+    let sec_old_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    // Warm shared join cache once, then measure sidebar_sections_at cache miss (using CachedMerged::hydrate)
+    sidebar_sections_cache_clear();
+    let _ = sidebar_sections_at(&hub, &p_sec, now).unwrap();
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        sidebar_sections_cache_clear();
+        let _ = sidebar_sections_at(&hub, &p_sec, now).unwrap();
+    }
+    let sec_new_miss_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    // Measure sidebar.sections hit across local here-only registry updates + ActivityLogged churn
+    let hit_iters = 50usize;
+    let t0 = Instant::now();
+    for i in 0..hit_iters {
+        crate::net::registry::set_cached(mk_reg(now + 100 + i as u64));
+        let _ = sidebar_sections_at(&hub, &p_sec, now).unwrap();
+    }
+    let sec_hit_churn_ms = t0.elapsed().as_secs_f64() * 1000.0 / hit_iters as f64;
+
+    // 2. data.projects.list: old uncached join_full + uncached Path::is_dir vs new join_full_cached + cached folder_gone
+    let projs = { let g = hub.model().await; capture_projects(&g) };
+    let asks = open_ask_counts(&hub);
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        folder_gone_cache_clear();
+        let local_rows = build_local_project_rows(&hub, &projs, &asks);
+        let here = mirrors.here();
+        let _ = mirrors.shown(|far| {
+            let join = pol.with_state(|st| crate::present::screen::join_full(st, far, mirrors)).unwrap();
+            let marks = mirrors.marks(far.iter().map(|(n, _)| n.as_str()).chain([here.as_str()]));
+            let un = crate::present::screen::Unified { far: &join.far, marks: &marks, here: &here, rows: &join.rows };
+            merged_rows_from_local(local_rows, far, &un)
+        });
+    }
+    let proj_old_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    // Warm folder_gone + shared join cache
+    let _ = build_local_project_rows(&hub, &projs, &asks);
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let local_rows = build_local_project_rows(&hub, &projs, &asks);
+        let _ = with_far(&hub, "", |far, un, _| merged_rows_from_local(local_rows, far, un));
+    }
+    let proj_new_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    // 3. data.far_pushes under local commit churn (old store_len busting every tick vs new decoupled fp skip)
+    let mut subs = Subs::default();
+    subs.subs.push((1, Topic::Lists));
+    let _ = far_pushes(&hub, &mut subs).await;
+    let fp_iters = 50usize;
+    let t0 = Instant::now();
+    for i in 0..fp_iters {
+        hub.commit(&json!({"$":"ActivityLogged","thread":"t0","act":format!("ba{i}"),"tone":"info","kind":"tool","summary":"ok","at":now + 10 + i as u64})).await.unwrap();
+        crate::net::registry::set_cached(mk_reg(now + 200 + i as u64));
+        let _ = far_pushes(&hub, &mut subs).await;
+    }
+    let fp_new_churn_ms = t0.elapsed().as_secs_f64() * 1000.0 / fp_iters as f64;
+
+    // Old far_pushes miss cost (uncached join_full + build_local_project_rows + to_string diff)
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        folder_gone_cache_clear();
+        let p = { let g = hub.model().await; capture_projects(&g) };
+        let a = open_ask_counts(&hub);
+        let lr = build_local_project_rows(&hub, &p, &a);
+        let here = mirrors.here();
+        let rows: HashMap<String, Value> = mirrors.shown(|far| {
+            let join = pol.with_state(|st| crate::present::screen::join_full(st, far, mirrors)).unwrap();
+            let marks = mirrors.marks(far.iter().map(|(n, _)| n.as_str()).chain([here.as_str()]));
+            let un = crate::present::screen::Unified { far: &join.far, marks: &marks, here: &here, rows: &join.rows };
+            merged_rows_from_local(lr, far, &un).into_iter().map(|x| (x.1, x.2)).collect()
+        });
+        let digests: HashMap<String, String> = rows.iter().map(|(k, v)| (k.clone(), v.to_string())).collect();
+        std::hint::black_box(digests);
+    }
+    let fp_old_churn_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    // 4. present.recent.join under here-only registry churn: old uncached join vs shared_join_and_merged hit
+    let t0 = Instant::now();
+    for i in 0..iters {
+        crate::net::registry::set_cached(mk_reg(now + 400 + i as u64));
+        let _ = mirrors.shown(|far| pol.with_state(|st| crate::present::screen::join_full(st, far, mirrors)).unwrap());
+    }
+    let join_old_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    let t0 = Instant::now();
+    for i in 0..hit_iters {
+        crate::net::registry::set_cached(mk_reg(now + 500 + i as u64));
+        let reg = crate::net::registry::cached_arc();
+        let _ = mirrors.shown(|far| pol.with_state(|st| crate::present::screen::shared_join_and_merged(st, far, mirrors, &reg).0).unwrap());
+    }
+    let join_new_ms = t0.elapsed().as_secs_f64() * 1000.0 / hit_iters as f64;
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    println!("\n=== perf/data-sidebar-far-registry benchmark (108 projects, 13,000 threads, 2 far machines) ===");
+    println!("data.sidebar.sections (miss)       : old = {:7.2} ms | new (hydrate) = {:6.2} ms ({:.1}x faster)", sec_old_ms, sec_new_miss_ms, sec_old_ms / sec_new_miss_ms.max(0.001));
+    println!("data.sidebar.sections (reg churn)  : old = {:7.2} ms | new (hit)     = {:6.3} ms ({:.0}x faster)", sec_old_ms, sec_hit_churn_ms, sec_old_ms / sec_hit_churn_ms.max(0.001));
+    println!("data.projects.list                 : old = {:7.2} ms | new           = {:6.2} ms ({:.1}x faster)", proj_old_ms, proj_new_ms, proj_old_ms / proj_new_ms.max(0.001));
+    println!("data.far_pushes (local+reg churn)  : old = {:7.2} ms | new           = {:6.3} ms ({:.0}x faster)", fp_old_churn_ms, fp_new_churn_ms, fp_old_churn_ms / fp_new_churn_ms.max(0.001));
+    println!("present.recent.join (here reg upd) : old = {:7.2} ms | new (hit)     = {:6.4} ms ({:.0}x faster)", join_old_ms, join_new_ms, join_old_ms / join_new_ms.max(0.0001));
+}
+
+#[test]
+fn rpc_reply_preserves_wire_bytes_and_moves_payload() {
+    let result = json!({"z":["x".repeat(65536), null], "a":false});
+    let ptr = result["z"][0].as_str().unwrap().as_ptr();
+    let old = json!({"t":"reply","id":"req","ok":true,"result":result});
+    assert_ne!(old["result"]["z"][0].as_str().unwrap().as_ptr(), ptr);
+    let moved = rpc_reply(json!("req"), Ok(result));
+    assert_eq!(moved["result"]["z"][0].as_str().unwrap().as_ptr(), ptr);
+
+    let error = json!({"message":"offline","errorCode":"away","machine":"peer"});
+    for (actual, expected) in [
+        (moved, old),
+        (rpc_reply(Value::Null, Ok(Value::Null)), json!({"t":"reply","id":null,"ok":true,"result":null})),
+        (rpc_reply(json!(7), Err(error.clone())), err_reply(json!(7), error)),
+    ] {
+        for json_mode in [true, false] {
+            assert_eq!(pack(&actual, json_mode), pack(&expected, json_mode));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_reply_matches_on_immediate_and_deferred_paths() {
+    let (_hub, port) = up("rpc-reply").await;
+    // projects.list ignores thread, but a far id routes the request through late_tx.
+    let params = json!({"thread":"peer~t"});
+    assert!(waits_far(&json!({"m":"projects.list","p":params})));
+    let mut ws = open(port, "&enc=json").await;
+    assert_eq!(next(&mut ws).await["t"], "hello");
+    let mut expected = ask(&mut ws, 1, "projects.list", json!({})).await;
+    assert_eq!(expected["ok"], true);
+    expected["id"] = json!(2);
+    assert_eq!(ask(&mut ws, 2, "projects.list", params.clone()).await, expected);
+}
+
+/// The first list after a start reads every thread's preview (`previews.rs`): together, not a page of rows per thread, and once for clients that ask at
+/// the same time. Each is still the newest message with words of the thread's newest page, whoever wrote it, never a deleted one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn a_first_list_reads_all_previews_together_and_once() {
+    const N: usize = 63;
+    let (mut log, mut want) = (String::new(), HashMap::new());
+    for i in 0..N {
+        let th = format!("w{i}"); let mut n = 0;
+        let mut add = |v: Value| { log += &format!("{v}\n"); };
+        add(json!({"$":"ThreadCreated","id":th,"project":"p1","title":"W","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700001000}));
+        let mut msg = |role: &str, text: &str| { n += 1; add(json!({"$":"MessagePosted","thread":th,"msg":format!("{th}-{n}"),"role":role,"text":text,"at":1700001000 + n})); };
+        let old = format!("older words {i}"); let new = format!("newest words {i}");
+        msg("user", "first"); msg("assistant", &old);
+        let act = |k: usize| json!({"$":"ActivityLogged","thread":th,"act":format!("{th}-a{k}"),"tone":"tool","kind":"Bash","summary":"ls","at":1700002000});
+        let shown = match i % 7 {
+            0 => { msg("assistant", &new); new }
+            1 => { for k in 0..3 { add(act(k)) } old }
+            2 => { msg("system", &new); add(act(0)); new }
+            3 => { msg("assistant", " \n"); old }
+            4 => { msg("user", "\u{a0}"); msg("user", " "); old }
+            5 => { msg("user", "taken back"); add(json!({"$":"MessageDeleted","thread":th,"msg":format!("{th}-3"),"at":1700003000})); old }
+            _ => { for k in 0..25 { add(act(k)) } String::new() }
+        };
+        want.insert(th, shown);
+    }
+    let (h, port) = up_with("previews", &log).await;
+    let mut wss = vec![]; for _ in 0..3 { let mut ws = open(port, "&enc=json").await; next(&mut ws).await; wss.push(ws) }
+    h.hub.store.reset_get_many_calls();
+    let all = futures_util::future::join_all(wss.iter_mut().map(|ws| ask(ws, 1, "shell.sync", json!({})))).await;
+    let calls = h.hub.store.get_many_calls();
+    for r in &all {
+        let got: HashMap<String, String> = r["result"]["threads"].as_array().unwrap().iter().filter(|t| s(t, "id").starts_with('w')).map(|t| (s(t, "id").to_string(), s(t, "preview").to_string())).collect();
+        assert_eq!(got, want);
+    }
+    assert!(calls <= 8, "{calls} log reads for the previews of {N} threads and three clients");
+    // kept: a second list reads nothing, and a new message is shown at once
+    h.hub.store.reset_get_many_calls();
+    ask(&mut wss[0], 2, "threads.list", json!({"limit":200})).await;
+    assert_eq!(h.hub.store.get_many_calls(), 0);
+    h.hub.commit(&json!({"$":"MessagePosted","thread":"w0","msg":"w0-9","role":"assistant","text":"just now","at":1700009000})).await.unwrap();
+    let r = ask(&mut wss[1], 3, "threads.list", json!({"limit":200})).await;
+    assert_eq!(r["result"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == "w0").unwrap()["preview"], "just now");
+}
+
+/// A new message in a table past 20,000 previews costs its own read, not every listed thread's again: the others are still held after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn a_new_message_in_a_long_list_keeps_the_other_previews() {
+    let said = |th: &str, id: &str, text: &str| json!({"$":"MessagePosted","thread":th,"msg":id,"role":"assistant","text":text,"at":1700000099});
+    let (h, port) = up_with("previews-many", &format!("{}\n{}\n", said("t2", "n2", "two"), said("t3", "n3", "three"))).await;
+    let mut ws = open(port, "&enc=json").await; next(&mut ws).await;
+    ask(&mut ws, 1, "threads.list", json!({})).await;
+    let path = h.hub.store.path().to_path_buf();
+    { let mut c = PREVIEWS.lock().unwrap(); for i in 0..20_001 { c.insert((path.clone(), format!("x{i}")), Default::default()); } }
+    h.hub.commit(&said("t1", "n1", "just now")).await.unwrap();
+    ask(&mut ws, 2, "threads.list", json!({})).await;
+    let held = { let c = PREVIEWS.lock().unwrap(); ["t1", "t2", "t3"].iter().filter(|t| c.contains_key(&(path.clone(), t.to_string()))).count() };
+    assert_eq!(held, 3, "previews held after one new message");
+    let r = ask(&mut ws, 3, "shell.sync", json!({})).await;
+    assert!(r["result"]["threads"].as_array().unwrap().iter().any(|t| t["preview"] == "just now"));
+    let left = PREVIEWS.lock().unwrap().keys().filter(|(p, _)| *p == path).count();
+    assert!((2..10).contains(&left), "a whole list drops what it does not hold: {left} left");
+}
+/// The table's bound: twice the list, and never less than 20,000.
+#[test] fn a_list_past_the_bound_keeps_all_its_own_previews() {
+    let path = std::path::PathBuf::from("/previews-bound");
+    let count = || PREVIEWS.lock().unwrap().keys().filter(|(p, _)| *p == path).count();
+    { let mut c = PREVIEWS.lock().unwrap(); for i in 0..25_300 { c.insert((path.clone(), format!("x{i}")), Default::default()); } }
+    let mut listed: HashMap<String, ThreadSnap> = (0..25_300).map(|i| (format!("x{i}"), ThreadSnap { meta: Default::default(), tip: Default::default(), preview: None, preview_snap: None })).collect();
+    previews::trim(&path, &listed); assert_eq!(count(), 25_300);
+    listed.retain(|id, _| id == "x7");
+    previews::trim(&path, &listed); assert_eq!(count(), 1);
+}

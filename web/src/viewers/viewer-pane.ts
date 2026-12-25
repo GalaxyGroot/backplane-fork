@@ -1,0 +1,2025 @@
+// Unified Web Viewer Pane for Backplane: Board, Schematic, 3D (+ worker), Mech, Gerbers.
+// Plugs into app.ts via `virtual:viewer-pane` (`mountViewerPane(el, api)`).
+// Panel-C header: `page · file`, Layers, Fit, Follow agent, Close. No KiCad toggle, no Split pane, no compare kinds.
+// Shared empty/loading/error states honor the hub's `retryable` flag and send `force: true` on Retry.
+
+import { onLocaleChange, t, trs } from "../i18n";
+import type { ViewerHostApi } from "../app";
+import type { RailEntry } from "../rail";
+import { decodeCbor, decodePlot2DFrame, isPlotFrame, type CborValue, type PlotChunk } from "./cbor";
+import { mountBrowserPane } from "./browser";
+import { mountDiffPane, mountFilesPane, mountReviewPane, type PaneHandle } from "./panes";
+import { Plot2DViewer, type LayerMasks } from "./plot2d";
+import { aeLayerSwatchRgb } from "./ae-theme";
+import { studio, studioBoard, viewerBoard } from "./sexcrandr";
+import { Solid3DViewer } from "./solid3d";
+import { canPopOut } from "../viewer-popout-model";
+import { isSolidCraftCad, SolidCraftWebEmbed, type SolidCraftWebStatus } from "./solidcraft-web";
+import { newMechPickerState, renderMechPicker, renderMechStrip, type MechCatalog } from "./mech-picker";
+import {
+  HistoryStripState,
+  matchesCompareKey,
+  SOLID_VIEW_PRESETS,
+  type ViewerRef,
+} from "./viewer-tools";
+
+interface LayerRow {
+  layer: number;
+  name: string;
+  on?: boolean;
+  active?: boolean;
+}
+
+interface LayersReply {
+  own: number;
+  focus: string;
+  off: number;
+  dim: number;
+  lift: number;
+  layerList?: LayerRow[];
+  layerMarks?: LayerRow[];
+  layerHead?: string;
+  layerMode?: number;
+  layerModes?: boolean;
+  layerReset?: boolean;
+}
+
+type PendingFrame =
+  | { kind: "bin"; buf: ArrayBuffer }
+  | { kind: "none"; key: string; none: string; retryable: boolean; big: boolean };
+
+const MAX_PENDING_FRAMES = 64;
+const MAX_PENDING_BYTES = 16 << 20;
+
+interface ViewerFilesReply {
+  root?: string;
+  pcb?: string;
+  sch?: string;
+  cad?: string;
+  edaBackends?: string[];
+  hasGerbers?: boolean;
+  sexcrandr?: boolean;
+}
+
+export interface RailHas {
+  board?: boolean;
+  schematic?: boolean;
+  mech?: boolean;
+  gerbers?: boolean;
+}
+
+export function pageHasBacking(page: string, has: RailHas): boolean {
+  switch (page) {
+    case "board":
+    case "3d":
+      return has.board !== false;
+    case "schematic":
+      return has.schematic !== false;
+    case "split":
+      return has.board !== false;
+    case "mech":
+      return has.mech !== false;
+    case "gerbers":
+      return has.gerbers !== false;
+    default:
+      return true;
+  }
+}
+
+export interface SplitControlState {
+  active: boolean;
+  disabled: boolean;
+  label: string;
+  title: string;
+}
+
+/** Pure header state for the Split layout-toggle icon button (driven by the hub's `group == "layout"` rail row). */
+export interface GerbersControlState {
+  active: boolean;
+  label: string;
+  title: string;
+}
+
+/** Board-header Gerbers toggle state: shown on Board / Gerbers whenever fabrication Gerbers exist. */
+export function gerbersControlState(hasGerbers: boolean, activePage: string): GerbersControlState | null {
+  if (!hasGerbers && activePage !== "gerbers") return null;
+  if (activePage !== "board" && activePage !== "gerbers") return null;
+  const label = t("gpui.gerbers", "Gerbers");
+  return {
+    active: activePage === "gerbers",
+    label,
+    title: `${label} (G)`,
+  };
+}
+
+export function splitControlState(entry: RailEntry | undefined, activePage: string): SplitControlState | null {
+  if (!entry) return null;
+  if (activePage !== "board" && activePage !== "schematic" && activePage !== "3d" && activePage !== "split") {
+    return null;
+  }
+  const active = activePage === "split" || entry.state === "on";
+  const disabled = !active && entry.state === "disabled";
+  const label = trs(entry.label || "Split");
+  const why = entry.why ? trs(entry.why) : "";
+  const title = disabled
+    ? why || label
+    : entry.key
+      ? `${label} (${entry.key.toUpperCase()})`
+      : label;
+  return { active, disabled, label, title };
+}
+
+function makeSplitIcon(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "square");
+  svg.setAttribute("stroke-linejoin", "miter");
+  svg.setAttribute("aria-hidden", "true");
+  for (const d of ["M3 3h18v18H3z", "M10 3v18"]) {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+/** Pop out (a box with an arrow leaving it) or, `back`, Dock (the arrow coming into it). */
+function makePopIcon(back: boolean): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "square");
+  svg.setAttribute("stroke-linejoin", "miter");
+  svg.setAttribute("aria-hidden", "true");
+  const paths = back
+    ? ["M14 4h6v16H4v-6", "M4 4l9 9", "M13 7v6H7"]
+    : ["M10 4H4v16h16v-6", "M20 4l-9 9", "M14 4h6v6"];
+  for (const d of paths) {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+function basename(path: string | undefined): string {
+  if (!path) return "";
+  const clean = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  const idx = clean.lastIndexOf("/");
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+function pageLabel(page: string): string {
+  switch (page) {
+    case "board": return t("viewer.board", "Board");
+    case "schematic": return t("viewer.schematic", "Schematic");
+    case "3d": return t("viewer.solid", "3D");
+    case "gerbers": return t("gpui.gerbers", "Gerbers");
+    case "split": return t("gpui.split", "Split");
+    case "mech": return t("viewer.mech", "Mech");
+    case "files": return t("viewer.files", "Files");
+    case "diff": return t("viewer.diff", "Diff");
+    case "review": return t("viewer.review", "Review");
+    case "browser": return t("bots.tab.browser", "Browser");
+    case "terminal": return t("viewer.terminal", "Terminal");
+    default: return page ? page.charAt(0).toUpperCase() + page.slice(1) : "";
+  }
+}
+
+function isLayerPage(p: string): boolean {
+  return p === "board" || p === "schematic" || p === "gerbers";
+}
+
+function isNonPlotPane(p: string): boolean {
+  return p === "files" || p === "diff" || p === "review" || p === "browser" || p === "terminal";
+}
+
+export function mountViewerPane(container: HTMLElement, api: ViewerHostApi): {
+  open: (kind: string, threadId: string, target?: { path?: string; line?: number }) => void;
+  close: () => void;
+  reconcileHas: (has: RailHas) => void;
+  refreshHeader: () => void;
+} {
+  const header = document.createElement("div");
+  header.className = "bp-vh";
+
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "bp-vh-title";
+  const pageNameEl = document.createElement("span");
+  pageNameEl.className = "bp-vh-page";
+  const fileSepEl = document.createElement("span");
+  fileSepEl.className = "bp-vh-sep";
+  fileSepEl.textContent = "·";
+  fileSepEl.hidden = true;
+  const fileNameEl = document.createElement("span");
+  fileNameEl.className = "bp-vh-file";
+  fileNameEl.hidden = true;
+  const hostSepEl = document.createElement("span");
+  hostSepEl.className = "bp-vh-sep";
+  hostSepEl.textContent = "·";
+  hostSepEl.hidden = true;
+  const hostBtnEl = document.createElement("button");
+  hostBtnEl.type = "button";
+  hostBtnEl.className = "bp-vh-host";
+  hostBtnEl.setAttribute("data-testid", "viewer-host-thread");
+  hostBtnEl.hidden = true;
+  hostBtnEl.addEventListener("click", () => {
+    const info = api.getHostThread?.();
+    if (info?.id) api.onOpenThread?.(info.id);
+  });
+  titleWrap.append(pageNameEl, fileSepEl, fileNameEl, hostSepEl, hostBtnEl);
+
+  const controlsEl = document.createElement("div");
+  controlsEl.className = "bp-vh-actions";
+
+  header.append(titleWrap, controlsEl);
+
+  const solidBarEl = document.createElement("div");
+  solidBarEl.className = "bp-solid-bar";
+  solidBarEl.setAttribute("data-testid", "solid-presets-bar");
+  solidBarEl.hidden = true;
+
+  const scInstallBarEl = document.createElement("div");
+  scInstallBarEl.className = "bp-sc-install-bar";
+  scInstallBarEl.setAttribute("data-testid", "sc-web-install-bar");
+  scInstallBarEl.hidden = true;
+
+  const bannerEl = document.createElement("div");
+  bannerEl.className = "bp-v-banner";
+  bannerEl.hidden = true;
+
+  const stageWrap = document.createElement("div");
+  stageWrap.className = "bp-v-stage-wrap";
+
+  const stage = document.createElement("div");
+  stage.className = "bp-v-stage";
+
+  const overlayEl = document.createElement("div");
+  overlayEl.className = "bp-v-overlay";
+  overlayEl.hidden = true;
+
+  const layersPop = document.createElement("div");
+  layersPop.className = "bp-v-layers";
+  layersPop.hidden = true;
+
+  const infoEl = document.createElement("div");
+  infoEl.className = "bp-v-info";
+  infoEl.hidden = true;
+
+  stageWrap.append(stage, overlayEl, layersPop, infoEl);
+
+  const historyBarEl = document.createElement("div");
+  historyBarEl.className = "bp-history-bar";
+  historyBarEl.setAttribute("data-testid", "viewer-history-bar");
+  historyBarEl.hidden = true;
+
+  // Mech: what the file on show is and where it sits (mech-picker.ts renderMechStrip)
+  const mechStripEl = document.createElement("div");
+  mechStripEl.className = "bp-mech-strip-host";
+  mechStripEl.hidden = true;
+
+  container.replaceChildren(header, mechStripEl, solidBarEl, scInstallBarEl, bannerEl, stageWrap, historyBarEl);
+
+  let threadId = "";
+  let page = "";
+  let watchGen = 0;
+  let watchPending = false;
+  let activeKeys = new Set<string>();
+  let pendingQueue: PendingFrame[] = [];
+  let pendingBytes = 0;
+  let heldChunks = new Map<string, PlotChunk[]>();
+  const chunkCache = new Map<string, PlotChunk>();
+  let filesInfo: ViewerFilesReply = {};
+  let mechParts: string[] = [];
+  let selectedMech = "";
+  /** The hub's catalog of the project's CAD files (`mech.list`'s `catalog`): kinds, groups, the file on show and where it sits. */
+  let mechCat: MechCatalog | null = null;
+  const mechUi = newMechPickerState();
+  /** The last design that opened here, for "Back to …" from one that does not. */
+  let lastGoodMech = "";
+  /** The Mech file a person chose in this thread, kept per thread on this browser so a reload opens it again (not the hub's default). */
+  const mechKey = (th: string) => `bp.mech.part:${th}`;
+  const keptMech = (th: string): string => {
+    try {
+      return localStorage.getItem(mechKey(th)) || "";
+    } catch {
+      return "";
+    }
+  };
+  const keepMech = (th: string, rel: string): void => {
+    try {
+      if (rel) localStorage.setItem(mechKey(th), rel);
+    } catch {}
+  };
+  /** The files the design on show links that the project has (`written` as the design names them, the project path): SolidCraft Web
+   * stages them beside it, so its links resolve as they do on disk. Names with folders in them are left to the engine. */
+  function mechLinks(): [string, string][] {
+    if (!mechCat || mechCat.rel !== selectedMech) return [];
+    return (mechCat.links || [])
+      .filter((l) => l.state !== "missing" && l.written && !/[\\/]/.test(l.written) && l.file)
+      .map((l) => [l.written as string, l.file as string]);
+  }
+  /** A press in the picker, the trail or the linked files: that file, kept; an agent's earlier viewer_show no longer pins the page. */
+  function pickMech(value: string): void {
+    if (!value || value === selectedMech) {
+      renderHeader();
+      return;
+    }
+    selectedMech = value;
+    selectedPath = "";
+    keepMech(threadId, value);
+    mechUi.open = false;
+    mechUi.refsOpen = false;
+    renderHeader();
+    void startWatch(false);
+  }
+  let selectedPath = "";
+  let filesTarget: { path?: string; line?: number } | undefined;
+
+  // Follow agent state
+  let followOn = false;
+  let followPaused = false;
+  let remoteOffline = "";
+  let followSeq = 0;
+
+  // Hub-driven Layers state
+  let layersOpen = false;
+  let layerOwn = 0;
+  let layerFocus = "";
+  let layerPresent = 0;
+  let lastLayers: LayersReply | null = null;
+
+  let plot2d: Plot2DViewer | null = null;
+  let activePlotKey = "";
+  let capture: ReturnType<typeof studio> | null = null;
+  let solid3d: Solid3DViewer | null = null;
+  let scWebEmbed: SolidCraftWebEmbed | null = null;
+  let scWebStatus: SolidCraftWebStatus | null = null;
+  let mechMode: "solidcraft" | "glb" = "solidcraft";
+  let scSaving = false;
+  let scReady = false;
+  let scPollTimer = 0;
+  let activePane: PaneHandle | null = null;
+  let activeTerm: { setTheme(light: boolean): void; destroy(): void } | null = null;
+
+  // Board / Schematic bottom history strip state (viewer.refs / viewer.compare)
+  const history = new HistoryStripState();
+  let playTimer = 0;
+  let compareMenuOpen = false;
+  let compareKeyPrefix = "";
+  let compareCommit = "";
+  let compareFile = "";
+  let activeCompareSig = "";
+
+  document.addEventListener("click", (e) => {
+    if (!compareMenuOpen) return;
+    if (e.target instanceof Node && historyBarEl.contains(e.target)) return;
+    compareMenuOpen = false;
+    renderHistoryBar();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (compareMenuOpen && e.key === "Escape") {
+      compareMenuOpen = false;
+      renderHistoryBar();
+    }
+  });
+
+  function stopHistoryPlay(): void {
+    if (playTimer) {
+      window.clearInterval(playTimer);
+      playTimer = 0;
+    }
+    history.playing = false;
+  }
+
+  function stopScInstallPoll(): void {
+    if (scPollTimer) {
+      window.clearInterval(scPollTimer);
+      scPollTimer = 0;
+    }
+  }
+
+  function startScInstallPoll(): void {
+    if (scPollTimer) return;
+    scPollTimer = window.setInterval(() => {
+      if (page !== "mech") {
+        stopScInstallPoll();
+        return;
+      }
+      void api.hub
+        .rpc<SolidCraftWebStatus>("solidcraft.web.status", {})
+        .then((st) => {
+          scWebStatus = st;
+          if (st.installed) {
+            stopScInstallPoll();
+            mechMode = "solidcraft";
+            void startWatch(false);
+          } else if (!st.installing) {
+            stopScInstallPoll();
+            renderScInstallBar();
+          } else {
+            renderScInstallBar();
+          }
+        })
+        .catch(() => {});
+    }, 1000);
+  }
+
+  function renderScInstallBar(): void {
+    const show =
+      page === "mech" &&
+      Boolean(selectedMech) &&
+      isSolidCraftCad(selectedMech) &&
+      Boolean(scWebStatus) &&
+      !scWebStatus!.installed &&
+      !scWebStatus!.copy;
+    scInstallBarEl.hidden = !show;
+    if (!show || !scWebStatus) {
+      scInstallBarEl.replaceChildren();
+      return;
+    }
+    const msg = document.createElement("span");
+    msg.className = "bp-sc-install-msg";
+    const sizeMb = Math.max(1, Math.round((scWebStatus.size || 110_833_494) / (1 << 20)));
+    if (scWebStatus.installing) {
+      const doneMb = Math.round((scWebStatus.install?.done || 0) / (1 << 20));
+      const step = doneMb > 0 ? `${doneMb}/${sizeMb} MB` : (scWebStatus.install?.note || "");
+      msg.textContent = t("solidcraft.web.installing", "Installing SolidCraft Web… {step}", { step });
+      startScInstallPoll();
+    } else {
+      const failNote =
+        scWebStatus.install?.state === "failed" && scWebStatus.install?.note
+          ? ` (${scWebStatus.install.note})`
+          : "";
+      msg.textContent =
+        t("solidcraft.web.install.prompt", "SolidCraft Web ({n} MB) adds full in-browser CAD editing.", {
+          n: sizeMb,
+        }) + failNote;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "bp-v-btn is-primary";
+    btn.setAttribute("data-testid", "sc-web-install-btn");
+    btn.textContent = t("solidcraft.web.install.btn", "Install SolidCraft Web");
+    btn.disabled = scWebStatus.installing;
+    btn.addEventListener("click", () => {
+      if (!scWebStatus || scWebStatus.installing) return;
+      scWebStatus = { ...scWebStatus, installing: true, install: { state: "running", note: "Downloading", done: 0, total: scWebStatus.size } };
+      renderScInstallBar();
+      startScInstallPoll();
+      void api.hub
+        .rpc<SolidCraftWebStatus>("solidcraft.web.install", { consent: true })
+        .then((st) => {
+          scWebStatus = st;
+          renderScInstallBar();
+        })
+        .catch((err) => {
+          stopScInstallPoll();
+          setBanner(err instanceof Error ? err.message : String(err), true);
+          if (scWebStatus) scWebStatus = { ...scWebStatus, installing: false };
+          renderScInstallBar();
+        });
+    });
+    scInstallBarEl.replaceChildren(msg, btn);
+  }
+
+  function renderSolidBar(): void {
+    const show = ((page === "3d" || page === "split") && !!solid3d) || (page === "mech" && scWebEmbed === null);
+    solidBarEl.hidden = !show;
+    if (!show) return;
+    if (solidBarEl.childElementCount > 0) return;
+    for (const preset of SOLID_VIEW_PRESETS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "bp-v-btn";
+      btn.textContent = preset.label;
+      btn.setAttribute("data-testid", `solid-view-${preset.id}`);
+      btn.addEventListener("click", () => {
+        solid3d?.setView(preset.id);
+      });
+      solidBarEl.append(btn);
+    }
+    const wireBtn = document.createElement("button");
+    wireBtn.type = "button";
+    wireBtn.className = "bp-v-btn";
+    wireBtn.textContent = "Wire";
+    wireBtn.title = "Toggle wireframe (Off / Overlay / Wireframe only)";
+    wireBtn.setAttribute("data-testid", "solid-wire");
+    const syncWireBtn = () => {
+      const m = solid3d?.getWireframe() ?? "off";
+      wireBtn.textContent = m === "off" ? "Wire" : m === "overlay" ? "Wire+" : "Wireframe";
+      wireBtn.classList.toggle("is-active", m !== "off");
+    };
+    wireBtn.addEventListener("click", () => {
+      solid3d?.cycleWireframe();
+      syncWireBtn();
+    });
+
+    const shadeBtn = document.createElement("button");
+    shadeBtn.type = "button";
+    shadeBtn.className = "bp-v-btn";
+    shadeBtn.textContent = "Studio";
+    shadeBtn.title = "Cycle shading (Studio PBR / Clay / Normals)";
+    shadeBtn.setAttribute("data-testid", "solid-shade");
+    const syncShadeBtn = () => {
+      const m = solid3d?.getShading() ?? "studio";
+      shadeBtn.textContent = m === "studio" ? "Studio" : m === "clay" ? "Clay" : "Normals";
+      shadeBtn.classList.toggle("is-active", m !== "studio");
+    };
+    shadeBtn.addEventListener("click", () => {
+      solid3d?.cycleShading();
+      syncShadeBtn();
+    });
+
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "bp-v-btn";
+    resetBtn.textContent = "Reset";
+    resetBtn.title = "Reset view, wireframe, and shading";
+    resetBtn.setAttribute("data-testid", "solid-reset");
+    resetBtn.addEventListener("click", () => {
+      solid3d?.setWireframe("off");
+      solid3d?.setShading("studio");
+      solid3d?.fit();
+      syncWireBtn();
+      syncShadeBtn();
+    });
+
+    const snapBtn = document.createElement("button");
+    snapBtn.type = "button";
+    snapBtn.className = "bp-v-btn";
+    snapBtn.textContent = "Snap view";
+    snapBtn.setAttribute("data-testid", "solid-snap");
+    snapBtn.addEventListener("click", () => {
+      if (!solid3d) return;
+      void solid3d.snapPng().then((blob) => {
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        const base = (currentFileName() || page || "view").replace(/[^a-zA-Z0-9._-]/g, "_");
+        a.download = `${base}-snap.png`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+    });
+    solidBarEl.append(wireBtn, shadeBtn, resetBtn, snapBtn);
+  }
+
+  async function applyHistorySelection(): Promise<void> {
+    if (!threadId || (page !== "board" && page !== "schematic")) return;
+    renderHistoryBar();
+    const cmp = history.compareRequest();
+    if (!cmp) {
+      compareKeyPrefix = "";
+      compareCommit = "";
+      compareFile = "";
+      activeCompareSig = "";
+      await startWatch(false);
+      return;
+    }
+    const sig = `${page}|${cmp.commit}|${cmp.bits}|${selectedPath}`;
+    if (sig === activeCompareSig && activeKeys.size > 0) {
+      setBanner(
+        history.highlightEdits
+          ? `Comparing against ${history.activeRef()?.label || cmp.commit.slice(0, 7)} (edits highlighted)`
+          : `Comparing against ${history.activeRef()?.label || cmp.commit.slice(0, 7)}`,
+        false
+      );
+      return;
+    }
+    const gen = ++watchGen;
+    activeKeys.clear();
+    heldChunks.clear();
+    clearPending();
+    watchPending = true;
+    compareKeyPrefix = "";
+    compareCommit = cmp.commit;
+    compareFile = "";
+    activeCompareSig = sig;
+    try {
+      let rawFile = selectedPath || (page === "schematic" ? filesInfo.sch : filesInfo.pcb) || "";
+      if (!rawFile) {
+        const vf = await api.hub.rpc<ViewerFilesReply>("viewer.files", { thread: threadId });
+        if (gen !== watchGen) return;
+        filesInfo = vf || {};
+        renderHeader();
+        rawFile = (page === "schematic" ? filesInfo.sch : filesInfo.pcb) || "";
+      }
+      if (!rawFile) {
+        throw new Error(`Unable to resolve ${page} file path for compare`);
+      }
+      const res = await api.hub.rpc<{ root?: string }>("viewer.compare", {
+        thread: threadId,
+        kind: page,
+        commit: cmp.commit,
+        bits: cmp.bits,
+        ...(selectedPath ? { path: selectedPath } : {}),
+      });
+      if (gen !== watchGen) return;
+      const root = typeof res?.root === "string" ? res.root : "";
+      const kindNum = page === "schematic" ? "1" : "0";
+      compareKeyPrefix = root ? `${kindNum}|${root}|diff\n` : `${kindNum}|`;
+      compareCommit = cmp.commit;
+      compareFile =
+        rawFile.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rawFile) || !root
+          ? rawFile
+          : `${root.replace(/\/+$/, "")}/${rawFile.replace(/^\/+/, "")}`;
+      watchPending = false;
+      const queued = pendingQueue;
+      clearPending();
+      for (const item of queued) {
+        if (item.kind === "bin") handleBinary(item.buf);
+        else handlePlotNone(item.key, item.none, item.retryable, item.big);
+      }
+      setBanner(
+        history.highlightEdits
+          ? `Comparing against ${history.activeRef()?.label || cmp.commit.slice(0, 7)} (edits highlighted)`
+          : `Viewing snapshot: ${history.activeRef()?.label || cmp.commit.slice(0, 7)}`,
+        false
+      );
+    } catch (err) {
+      if (gen !== watchGen) return;
+      watchPending = false;
+      compareKeyPrefix = "";
+      compareCommit = "";
+      compareFile = "";
+      activeCompareSig = "";
+      clearPending();
+      setBanner(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  function renderHistoryBar(): void {
+    const show = page === "board" || page === "schematic";
+    historyBarEl.hidden = !show;
+    if (!show) return;
+
+    const left = document.createElement("div");
+    left.className = "bp-history-group";
+
+    const prevBtn = document.createElement("button");
+    prevBtn.type = "button";
+    prevBtn.className = "bp-v-btn";
+    prevBtn.textContent = "<";
+    prevBtn.title = "Older snapshot";
+    prevBtn.disabled = history.refs.length === 0 || history.index >= history.refs.length - 1;
+    prevBtn.setAttribute("data-testid", "history-prev");
+    prevBtn.addEventListener("click", () => {
+      stopHistoryPlay();
+      if (history.step(1)) void applyHistorySelection();
+    });
+
+    const playBtn = document.createElement("button");
+    playBtn.type = "button";
+    playBtn.className = "bp-v-btn" + (history.playing ? " is-on" : "");
+    playBtn.textContent = history.playing ? "⏸" : "▶";
+    playBtn.title = history.playing ? "Pause history" : "Play history";
+    playBtn.disabled = history.refs.length === 0;
+    playBtn.setAttribute("data-testid", "history-play");
+    playBtn.addEventListener("click", () => {
+      if (history.playing) {
+        stopHistoryPlay();
+        renderHistoryBar();
+        return;
+      }
+      if (history.refs.length === 0) return;
+      history.playing = true;
+      if (history.isLive()) {
+        history.index = history.refs.length - 1;
+        void applyHistorySelection();
+      } else {
+        renderHistoryBar();
+      }
+      playTimer = window.setInterval(() => {
+        if (!history.playing || (page !== "board" && page !== "schematic")) {
+          stopHistoryPlay();
+          renderHistoryBar();
+          return;
+        }
+        if (history.step(-1)) {
+          void applyHistorySelection();
+        } else {
+          stopHistoryPlay();
+          renderHistoryBar();
+        }
+      }, 1400);
+    });
+
+    const nextBtn = document.createElement("button");
+    nextBtn.type = "button";
+    nextBtn.className = "bp-v-btn";
+    nextBtn.textContent = ">";
+    nextBtn.title = "Newer snapshot";
+    nextBtn.disabled = history.isLive();
+    nextBtn.setAttribute("data-testid", "history-next");
+    nextBtn.addEventListener("click", () => {
+      stopHistoryPlay();
+      if (history.step(-1)) void applyHistorySelection();
+    });
+
+    const liveBtn = document.createElement("button");
+    liveBtn.type = "button";
+    liveBtn.className = "bp-v-btn" + (!remoteOffline && history.isLive() ? " is-on" : "");
+    liveBtn.textContent = remoteOffline ? "Offline (stale)" : "Live";
+    liveBtn.setAttribute("data-testid", "history-live");
+    liveBtn.addEventListener("click", () => {
+      stopHistoryPlay();
+      if (history.goLive()) {
+        setBanner("", false);
+        void applyHistorySelection();
+      }
+    });
+
+    const labelEl = document.createElement("span");
+    labelEl.className = "bp-history-label";
+    labelEl.setAttribute("data-testid", "history-label");
+    const active = history.activeRef();
+    labelEl.textContent = active
+      ? active.label || active.commit.slice(0, 7)
+      : history.refs.length > 0
+      ? `${history.refs.length} saved`
+      : "";
+    labelEl.hidden = !labelEl.textContent;
+
+    left.append(prevBtn, playBtn, nextBtn, liveBtn, labelEl);
+
+    const right = document.createElement("div");
+    right.className = "bp-history-group";
+
+    const hlBtn = document.createElement("button");
+    hlBtn.type = "button";
+    hlBtn.className = "bp-v-btn" + (history.highlightEdits ? " is-on" : "");
+    hlBtn.textContent = "Highlight edits";
+    hlBtn.disabled = history.refs.length === 0;
+    hlBtn.setAttribute("data-testid", "history-highlight");
+    hlBtn.addEventListener("click", () => {
+      stopHistoryPlay();
+      history.toggleHighlight();
+      void applyHistorySelection();
+    });
+
+    const cmpWrap = document.createElement("div");
+    cmpWrap.className = "bp-history-menu-wrap";
+
+    const cmpBtn = document.createElement("button");
+    cmpBtn.type = "button";
+    cmpBtn.className = "bp-v-btn" + (compareMenuOpen || !history.isLive() ? " is-on" : "");
+    cmpBtn.disabled = history.refs.length === 0;
+    cmpBtn.setAttribute("data-testid", "history-compare");
+    cmpBtn.setAttribute("aria-haspopup", "menu");
+    cmpBtn.setAttribute("aria-expanded", String(compareMenuOpen));
+    cmpBtn.textContent = active ? `Compare: ${active.label || active.commit.slice(0, 7)} ▾` : "Compare ▾";
+    cmpBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      compareMenuOpen = !compareMenuOpen;
+      renderHistoryBar();
+    });
+    cmpWrap.append(cmpBtn);
+
+    if (compareMenuOpen && history.refs.length > 0) {
+      const menu = document.createElement("div");
+      menu.className = "bp-history-menu";
+      menu.setAttribute("role", "menu");
+      menu.setAttribute("data-testid", "history-compare-menu");
+
+      const addItem = (label: string, commit: string, selected: boolean) => {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "bp-history-menu-item" + (selected ? " is-active" : "");
+        item.setAttribute("role", "menuitem");
+        item.setAttribute("data-commit", commit);
+        item.textContent = label;
+        item.addEventListener("click", () => {
+          compareMenuOpen = false;
+          stopHistoryPlay();
+          if (history.selectCommit(commit)) {
+            if (history.isLive()) setBanner("", false);
+            void applyHistorySelection();
+          } else {
+            renderHistoryBar();
+          }
+        });
+        menu.append(item);
+      };
+
+      addItem("Live (working tree)", "", history.isLive());
+      for (const r of history.refs) {
+        addItem(r.label || r.commit.slice(0, 7), r.commit, active?.commit === r.commit);
+      }
+      cmpWrap.append(menu);
+    }
+
+    right.append(hlBtn, cmpWrap);
+    historyBarEl.replaceChildren(left, right);
+  }
+
+  async function loadHistoryRefs(forThread: string): Promise<void> {
+    if (!forThread) return;
+    try {
+      const res = await api.hub.rpc<{ refs?: ViewerRef[] }>("viewer.refs", { thread: forThread });
+      if (forThread !== threadId) return;
+      history.setRefs(Array.isArray(res?.refs) ? res.refs : []);
+      renderHistoryBar();
+    } catch {
+      if (forThread !== threadId) return;
+      history.setRefs([]);
+      renderHistoryBar();
+    }
+  }
+
+  function isLight(): boolean {
+    return document.documentElement.classList.contains("light");
+  }
+
+  const themeObs = new MutationObserver(() => {
+    const light = isLight();
+    plot2d?.setTheme(light);
+    solid3d?.setTheme(light);
+    scWebEmbed?.setTheme(light);
+    activeTerm?.setTheme(light);
+    if (!layersPop.hidden) renderLayersPopover();
+  });
+  themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+
+  // bigKey: a 3D model the hub refused for its size; the card offers "Load it anyway" (kicad.big reads it past the limit)
+  function setOverlay(mode: "none" | "loading" | "empty" | "error", text = "", retryable = false, bigKey = ""): void {
+    if (mode === "none") {
+      overlayEl.hidden = true;
+      overlayEl.replaceChildren();
+      return;
+    }
+    overlayEl.hidden = false;
+    overlayEl.className = `bp-v-overlay is-${mode}`;
+    const card = document.createElement("div");
+    card.className = "bp-v-state-card";
+    const msg = document.createElement("div");
+    msg.className = "bp-v-state-msg";
+    msg.textContent = text;
+    card.append(msg);
+    if (retryable) {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "bp-v-btn is-primary";
+      retryBtn.textContent = t("tools.retry", "Retry");
+      retryBtn.addEventListener("click", () => void startWatch(true));
+      card.append(retryBtn);
+    }
+    if (bigKey) {
+      const next = document.createElement("div");
+      next.className = "bp-v-state-msg";
+      next.textContent = t("gpui.c.solid.big.next", "Loading it may take a while and a lot of memory.");
+      const bigBtn = document.createElement("button");
+      bigBtn.type = "button";
+      bigBtn.className = "bp-v-btn is-primary";
+      bigBtn.textContent = t("gpui.c.solid.load.big", "Load it anyway");
+      bigBtn.addEventListener("click", () => {
+        setOverlay("loading", t("gpui.c.solid.loading.big", "Loading it anyway…"));
+        void api.hub.rpc("kicad.big", { key: bigKey }).catch(() => setOverlay("error", text, false, bigKey));
+      });
+      card.append(next, bigBtn);
+    }
+    overlayEl.replaceChildren(card);
+  }
+
+  /** A design the hub could not read: what happened in words, the reason (file, line) below it, and the ways on: back to the design
+   * shown before it, or the picker. No editor is loaded for it. */
+  function showBrokenMech(cat: MechCatalog): void {
+    solidBarEl.hidden = true;
+    scInstallBarEl.hidden = true;
+    overlayEl.hidden = false;
+    overlayEl.className = "bp-v-overlay is-error";
+    const card = document.createElement("div");
+    card.className = "bp-v-state-card bp-mech-broken";
+    const head = document.createElement("div");
+    head.className = "bp-v-state-msg";
+    head.textContent = t("gpui.mech.broken.head", "{name} can't be opened", { name: basename(cat.rel || "") });
+    const detail = document.createElement("div");
+    detail.className = "bp-mech-broken-detail";
+    detail.textContent = (cat.err || "").replace(/^Cannot open [^:]+: /, "");
+    const acts = document.createElement("div");
+    acts.className = "bp-mech-broken-acts";
+    if (lastGoodMech && lastGoodMech !== cat.rel) {
+      const back = document.createElement("button");
+      back.type = "button";
+      back.className = "bp-v-btn is-primary";
+      back.textContent = t("gpui.mech.broken.back", "Back to {name}", { name: basename(lastGoodMech) });
+      back.addEventListener("click", () => pickMech(lastGoodMech));
+      acts.append(back);
+    }
+    const other = document.createElement("button");
+    other.type = "button";
+    other.className = "bp-v-btn";
+    other.textContent = t("gpui.mech.broken.other", "Open another file");
+    other.addEventListener("click", () => {
+      mechUi.open = true;
+      renderHeader();
+    });
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "bp-v-btn";
+    retry.textContent = t("tools.retry", "Retry");
+    // a design mid-write reads again (the catalog re-reads a file whose size or time changed)
+    retry.addEventListener("click", () => void startWatch(true));
+    acts.append(other, retry);
+    card.append(head, detail, acts);
+    overlayEl.replaceChildren(card);
+  }
+
+  function setBanner(note: string, warn: boolean): void {
+    bannerEl.textContent = note;
+    bannerEl.style.whiteSpace = warn ? "pre-wrap" : "";
+    bannerEl.style.fontFamily = warn && note.includes("\n") ? "monospace" : "";
+    bannerEl.hidden = !note;
+    bannerEl.classList.toggle("is-warn", warn);
+  }
+
+  /** What the Files page's folder is called ("Project", the thread's name, "This thread's copy"): files.git's scope, as the desktop's header says it. */
+  let filesScope = "";
+  function currentFileName(): string {
+    if (selectedPath) return basename(selectedPath);
+    if (page === "board" || page === "3d" || page === "split") return basename(viewerBoard(selectedPath, filesInfo.pcb));
+    if (page === "schematic") return basename(filesInfo.sch);
+    if (page === "mech") return basename(selectedMech);
+    if (page === "files") return filesScope;
+    return "";
+  }
+
+  /** The file this page shows, when it shows a chosen one (a mech part, a linked file): what a pop-out or dock carries over. */
+  function currentTargetPath(): string {
+    if (page === "mech") return selectedMech || selectedPath;
+    return selectedPath;
+  }
+
+  function renderHeader(): void {
+    stageWrap.classList.toggle("bp-hardware-view", ["board","schematic","gerbers","3d","mech"].includes(page));
+    pageNameEl.textContent = pageLabel(page);
+    const fname = currentFileName();
+    fileSepEl.hidden = !fname;
+    fileNameEl.hidden = !fname;
+    fileNameEl.textContent = fname;
+
+    const hostInfo = api.getHostThread?.() ?? null;
+    const showHost = Boolean(hostInfo && hostInfo.id && hostInfo.title);
+    hostSepEl.hidden = !showHost;
+    hostBtnEl.hidden = !showHost;
+    if (showHost && hostInfo) {
+      hostBtnEl.textContent = hostInfo.title;
+      hostBtnEl.title = `${t("web.open.thread", "Open thread")}: ${hostInfo.title}`;
+    }
+
+    controlsEl.replaceChildren();
+
+    if (
+      Array.isArray(filesInfo.edaBackends) &&
+      filesInfo.edaBackends.length > 1 &&
+      (page === "board" || page === "schematic" || page === "3d" || page === "split")
+    ) {
+      for (const b of filesInfo.edaBackends) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "bp-v-btn" + (filesInfo.cad === b ? " is-on" : "");
+        btn.dataset.edaBackend = b;
+        btn.textContent = b === "kicad" ? "KiCad" : b;
+        btn.setAttribute("aria-pressed", filesInfo.cad === b ? "true" : "false");
+        btn.addEventListener("click", () => {
+          if (filesInfo.cad === b || !threadId) return;
+          void (async () => {
+            try {
+              const updated = await api.hub.rpc<ViewerFilesReply>("viewer.eda", {
+                thread: threadId,
+                backend: b,
+              });
+              if (updated) filesInfo = updated;
+              selectedPath = "";
+              renderHeader();
+              void startWatch(true);
+            } catch (err) {
+              setBanner(err instanceof Error ? err.message : String(err), true);
+            }
+          })();
+        });
+        controlsEl.append(btn);
+      }
+    }
+
+    mechStripEl.hidden = true;
+    if (page === "mech" && mechCat && (mechCat.parts || []).length > 0) {
+      const picker = renderMechPicker(mechCat, mechUi, pickMech, renderHeader);
+      if (picker) controlsEl.append(picker);
+      const strip = renderMechStrip(mechCat, mechUi, pickMech, renderHeader);
+      mechStripEl.replaceChildren(...(strip ? [strip] : []));
+      mechStripEl.hidden = !strip;
+    } else if (page === "mech" && mechParts.length > 1) {
+      // a hub with no catalog: the files by name
+      const sel = document.createElement("select");
+      sel.className = "bp-v-select";
+      sel.setAttribute("aria-label", t("viewer.mech", "Mech"));
+      for (const p of mechParts) {
+        const opt = document.createElement("option");
+        opt.value = p;
+        opt.textContent = basename(p);
+        opt.selected = p === selectedMech;
+        sel.append(opt);
+      }
+      sel.addEventListener("change", () => pickMech(sel.value));
+      controlsEl.append(sel);
+    }
+
+    if (isLayerPage(page)) {
+      const layersBtn = document.createElement("button");
+      layersBtn.type = "button";
+      layersBtn.className = "bp-v-btn" + (layersOpen ? " is-on" : "");
+      layersBtn.textContent = lastLayers?.layerHead || "Layers";
+      layersBtn.setAttribute("data-testid", "viewer-layers-btn");
+      layersBtn.addEventListener("click", () => {
+        layersOpen = !layersOpen;
+        layersPop.hidden = !layersOpen;
+        layersBtn.classList.toggle("is-on", layersOpen);
+        if (layersOpen) void syncLayers("", "");
+      });
+      controlsEl.append(layersBtn);
+    }
+
+    // a design that does not open has no editor and no view to fit: only the picker and the way on
+    const mechBroken = page === "mech" && mechCat?.role === "broken" && mechCat.rel === selectedMech;
+    if (page === "mech" && selectedMech && isSolidCraftCad(selectedMech) && scWebStatus?.installed && !mechBroken) {
+      if (scWebEmbed !== null) {
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "bp-v-btn is-primary";
+        saveBtn.textContent = scSaving
+          ? t("solidcraft.web.saving", "Saving…")
+          : t("solidcraft.web.save", "Save");
+        saveBtn.disabled = !scReady || scSaving || Boolean(scWebStatus.copy);
+        if (scWebStatus.copy) {
+          saveBtn.title = t("solidcraft.web.readonly", "Read-only copy: edits cannot be saved.");
+        }
+        saveBtn.setAttribute("data-testid", "viewer-sc-save");
+        saveBtn.addEventListener("click", () => {
+          if (!scWebEmbed || !scReady || scSaving || scWebStatus?.copy) return;
+          scSaving = true;
+          renderHeader();
+          scWebEmbed.save();
+        });
+        controlsEl.append(saveBtn);
+      }
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "bp-v-btn";
+      toggleBtn.textContent =
+        scWebEmbed !== null
+          ? t("solidcraft.web.preview", "Fast preview")
+          : t("solidcraft.web.open", "SolidCraft Web");
+      toggleBtn.setAttribute("data-testid", "viewer-sc-toggle");
+      toggleBtn.addEventListener("click", () => {
+        mechMode = scWebEmbed !== null ? "glb" : "solidcraft";
+        void startWatch(false);
+      });
+      controlsEl.append(toggleBtn);
+    }
+
+    if ((page === "board" || page === "schematic" || page === "3d" || page === "mech" || page === "gerbers") && !mechBroken) {
+      const fitBtn = document.createElement("button");
+      fitBtn.type = "button";
+      fitBtn.className = "bp-v-btn";
+      fitBtn.textContent = "Fit";
+      fitBtn.setAttribute("data-testid", "viewer-fit-btn");
+      fitBtn.addEventListener("click", () => {
+        plot2d?.fit();
+        solid3d?.fit();
+        capture?.fit();
+        scWebEmbed?.fit();
+      });
+      controlsEl.append(fitBtn);
+    }
+
+    if ((page === "board" || page === "schematic") && api.hub.hasFeature("follow")) {
+      const followBtn = document.createElement("button");
+      followBtn.type = "button";
+      followBtn.className = "bp-v-btn" + (followOn && !followPaused ? " is-on" : "");
+      followBtn.textContent = followOn
+        ? followPaused
+          ? t("gpui.follow.paused", "Follow (paused)")
+          : "Follow agent"
+        : "Follow agent";
+      followBtn.setAttribute("data-testid", "viewer-follow-btn");
+      followBtn.addEventListener("click", () => void toggleFollow());
+      controlsEl.append(followBtn);
+    }
+
+    if (page === "mech" && api.setViewerFullscreen) {
+      const fsOn = Boolean(api.isViewerFullscreen?.());
+      const fsBtn = document.createElement("button");
+      fsBtn.type = "button";
+      fsBtn.className = "bp-v-btn" + (fsOn ? " is-on" : "");
+      fsBtn.textContent = fsOn
+        ? t("gpui.c.kicad.exit.full.screen", "Exit full screen")
+        : t("gpui.c.kicad.full.screen", "Full screen");
+      fsBtn.title = fsOn
+        ? t("gpui.c.solidcraft.exit.full.tip", "Restore the chat and sidebar (Esc)")
+        : t("gpui.c.solidcraft.full.tip", "Expand SolidCraft to fill the window (Esc to restore)");
+      fsBtn.setAttribute("data-testid", "viewer-fullscreen-btn");
+      fsBtn.addEventListener("click", () => {
+        api.setViewerFullscreen?.(!Boolean(api.isViewerFullscreen?.()));
+        renderHeader();
+      });
+      controlsEl.append(fsBtn);
+    }
+
+    const gerbersState = gerbersControlState(Boolean(filesInfo.hasGerbers), page);
+    if (gerbersState) {
+      const gBtn = document.createElement("button");
+      gBtn.type = "button";
+      gBtn.className = "bp-v-btn" + (gerbersState.active ? " is-on" : "");
+      gBtn.textContent = gerbersState.label;
+      gBtn.title = gerbersState.title;
+      gBtn.setAttribute("aria-pressed", gerbersState.active ? "true" : "false");
+      gBtn.setAttribute("data-testid", "viewer-gerbers-btn");
+      gBtn.addEventListener("click", () => {
+        const next = page === "gerbers" ? "board" : "gerbers";
+        stopHistoryPlay();
+        history.goLive();
+        layerOwn = 0;
+        layerFocus = "";
+        layerPresent = 0;
+        lastLayers = null;
+        page = next;
+        void startWatch(false);
+      });
+      controlsEl.append(gBtn);
+    }
+
+    if (["board", "split"].includes(page) && api.openStudio && filesInfo.sexcrandr && studioBoard(selectedPath, filesInfo.pcb)) {
+      const btn = document.createElement("button");
+      btn.className = "bp-v-btn";
+      btn.textContent = "SexyRendr";
+      btn.onclick = () => api.openStudio?.(studioBoard(selectedPath, filesInfo.pcb));
+      controlsEl.append(btn);
+    }
+    // The browser rail omits the desktop's three-pane Split. Our two panes
+    // need just the selected PCB, including on projects with no schematic.
+    const board = viewerBoard(selectedPath, filesInfo.pcb);
+    const layout = api.getSplitEntry?.() ?? (board ? {id:"split", label:"Split", icon:"split", state:"off" as const} : undefined);
+    const splitState = api.toggleSplit ? splitControlState(layout, page) : null;
+    if (splitState) {
+      const splitBtn = document.createElement("button");
+      splitBtn.type = "button";
+      splitBtn.className = "bp-v-btn bp-v-icon" + (splitState.active ? " is-on" : "");
+      splitBtn.disabled = splitState.disabled;
+      splitBtn.title = splitState.title;
+      splitBtn.setAttribute("aria-label", splitState.label);
+      splitBtn.setAttribute("aria-pressed", splitState.active ? "true" : "false");
+      splitBtn.setAttribute("data-testid", "viewer-split-btn");
+      splitBtn.appendChild(makeSplitIcon());
+      if (!splitState.disabled) {
+        splitBtn.addEventListener("click", () => api.toggleSplit?.(board));
+      }
+      controlsEl.append(splitBtn);
+    }
+
+    if (api.popOut && canPopOut(page)) {
+      const popBtn = document.createElement("button");
+      popBtn.type = "button";
+      popBtn.className = "bp-v-btn bp-v-icon";
+      const popLabel = t("gpui.c.term.pop", "Pop out");
+      popBtn.title = `${popLabel} (${t("web.popout.tip", "a window of its own")})`;
+      popBtn.setAttribute("aria-label", popLabel);
+      popBtn.setAttribute("data-testid", "viewer-popout-btn");
+      popBtn.appendChild(makePopIcon(false));
+      popBtn.addEventListener("click", () => api.popOut?.(page, currentTargetPath() ? { path: currentTargetPath() } : undefined));
+      controlsEl.append(popBtn);
+    }
+
+    api.onPageChange?.(page, pageLabel(page), fname, currentTargetPath());
+
+    // the popped-out window has one exit, its header's Dock back: no ✕ here
+    if (api.hideClose) return;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "bp-v-btn bp-v-close";
+    closeBtn.textContent = "✕";
+    closeBtn.title = t("common.close", "Close");
+    closeBtn.setAttribute("aria-label", t("common.close", "Close"));
+    closeBtn.setAttribute("data-testid", "viewer-close-btn");
+    closeBtn.addEventListener("click", () => api.closeViewer());
+    controlsEl.append(closeBtn);
+  }
+
+  function renderLayersPopover(): void {
+    if (!lastLayers) {
+      layersPop.replaceChildren();
+      return;
+    }
+    const frag = document.createDocumentFragment();
+
+    const head = document.createElement("div");
+    head.className = "bp-v-layers-head";
+    const title = document.createElement("span");
+    title.textContent = lastLayers.layerHead || "Layers";
+    head.append(title);
+    if (lastLayers.layerReset) {
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "bp-v-btn";
+      resetBtn.textContent = "Reset";
+      resetBtn.addEventListener("click", () => void syncLayers("reset", ""));
+      head.append(resetBtn);
+    }
+    frag.append(head);
+
+    if (lastLayers.layerModes) {
+      const modes = document.createElement("div");
+      modes.className = "bp-v-layers-modes";
+      ["All", "Dim", "Only"].forEach((lbl, idx) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "bp-v-btn" + (lastLayers?.layerMode === idx ? " is-on" : "");
+        b.textContent = lbl;
+        b.addEventListener("click", () => void syncLayers("mode", String(idx)));
+        modes.append(b);
+      });
+      frag.append(modes);
+    }
+
+    const presentColors = plot2d?.presentColors() ?? new Map<number, number>();
+    const lightNow = isLight();
+    const frameKey = activePlotKey;
+    const allRows = (lastLayers.layerList || []).concat(lastLayers.layerMarks || []);
+    const list = document.createElement("div");
+    list.className = "bp-v-layers-list";
+    for (const row of allRows) {
+      const rawCol = presentColors.get(row.layer);
+      if (rawCol === undefined) continue;
+      const col = aeLayerSwatchRgb(lightNow, frameKey, row.layer, rawCol);
+      const item = document.createElement("div");
+      item.className = "bp-v-layer-row" + (row.active ? " is-focus" : "");
+
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = row.on !== false;
+      chk.addEventListener("change", () => void syncLayers("toggle", String(row.layer)));
+
+      const sw = document.createElement("span");
+      sw.className = "bp-v-layer-swatch";
+      const r = (col >>> 16) & 0xff;
+      const g = (col >>> 8) & 0xff;
+      const b = col & 0xff;
+      sw.style.background = row.on !== false ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},0.2)`;
+
+      const lbl = document.createElement("button");
+      lbl.type = "button";
+      lbl.className = "bp-v-layer-name";
+      lbl.textContent = row.name;
+      lbl.addEventListener("click", () => void syncLayers("pick", String(row.layer)));
+
+      item.append(chk, sw, lbl);
+      list.append(item);
+    }
+    frag.append(list);
+    layersPop.replaceChildren(frag);
+  }
+
+  async function syncLayers(action: string, value: string): Promise<void> {
+    if (!isLayerPage(page)) return;
+    const gen = watchGen;
+    try {
+      const res = await api.hub.rpc<LayersReply>("viewer.layers", {
+        kind: page,
+        present: layerPresent,
+        off: layerOwn,
+        focus: layerFocus,
+        ...(action ? { action, value } : {}),
+      });
+      if (gen !== watchGen || !res) return;
+      layerOwn = Number(res.own) || 0;
+      layerFocus = typeof res.focus === "string" ? res.focus : "";
+      lastLayers = res;
+      const masks: LayerMasks = {
+        off: Number(res.off) || 0,
+        dim: Number(res.dim) || 0,
+        lift: typeof res.lift === "number" ? res.lift : 255,
+      };
+      plot2d?.setLayers(masks);
+      renderHeader();
+      if (layersOpen) renderLayersPopover();
+    } catch {
+      // ignore transient layer errors
+    }
+  }
+
+  async function pauseFollowOnUserMove(): Promise<void> {
+    if (!followOn || followPaused || !threadId || !api.hub.hasFeature("follow")) return;
+    followPaused = true;
+    renderHeader();
+    try {
+      await api.hub.rpc("viewer.follow", { thread: threadId, action: "pause" });
+    } catch {}
+  }
+
+  async function toggleFollow(): Promise<void> {
+    if (!threadId || !api.hub.hasFeature("follow")) return;
+    const action = !followOn ? "on" : followPaused ? "resume" : "off";
+    try {
+      const res = await api.hub.rpc<{ on?: boolean; paused?: boolean; seq?: number; focus?: { box?: number[] } }>(
+        "viewer.follow",
+        { thread: threadId, action }
+      );
+      followOn = !!res.on;
+      followPaused = !!res.paused;
+      renderHeader();
+      if (res.on && !res.paused && res.focus && Array.isArray(res.focus.box) && res.focus.box.length === 4 && (res.seq || 0) > followSeq) {
+        followSeq = res.seq || followSeq;
+        plot2d?.zoomToBoxMm([res.focus.box[0], res.focus.box[1], res.focus.box[2], res.focus.box[3]]);
+      }
+    } catch {}
+  }
+
+  function clearProbe(): void {
+    infoEl.hidden = true;
+    infoEl.replaceChildren();
+    plot2d?.setHighlights([]);
+  }
+
+  /** #2016: the picked track's Optimize actions (its line, or its whole net) on a live board: KiCad's optimizer, the pours refilled, saved. */
+  function optimizeButtons(key: string, info: string, on: [number, number] | undefined): HTMLElement | null {
+    const [title, ...fields] = info.split(";");
+    const path = key.split("|").slice(2).join("|");
+    if (title !== "track" || !on || !key.startsWith("0|") || path.startsWith("git\t") || path.startsWith("diff\n")) return null;
+    const field = (k: string) => fields.find((f) => f.startsWith(k + "="))?.slice(k.length + 1) || "";
+    const net = field("net");
+    if (!net) return null;
+    const bar = document.createElement("div");
+    bar.className = "bp-v-info-rows";
+    const note = document.createElement("span");
+    note.className = "bp-v-info-chip";
+    note.hidden = true;
+    const button = (label: string, scope: "line" | "net") => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "bp-v-info-chip";
+      b.textContent = label;
+      b.addEventListener("click", async () => {
+        for (const x of bar.querySelectorAll("button")) (x as HTMLButtonElement).disabled = true;
+        try {
+          const r = await api.hub.rpc<{ optimized?: number; considered?: number }>("viewer.optimize", { key, thread: threadId, kind: "track", net, layer: field("layer"), at: [on[0] / 1000, on[1] / 1000], scope });
+          note.textContent = `${r.optimized ?? 0}/${r.considered ?? 0}`;
+        } catch (e) {
+          note.textContent = e instanceof Error ? e.message : String(e);
+        }
+        note.hidden = false;
+        for (const x of bar.querySelectorAll("button")) (x as HTMLButtonElement).disabled = false;
+      });
+      return b;
+    };
+    bar.append(button(t("gpui.plot.ctx.optimize.track", "Optimize track"), "line"), button(t("gpui.plot.ctx.optimize.net", "Optimize all {net} tracks", { net }), "net"), note);
+    return bar;
+  }
+
+  function renderProbeCard(info: string): { ref?: string; net?: string } {
+    const parts = info.split(";").filter(Boolean);
+    const title = parts.shift() || info;
+    const rows: Array<[string, string]> = [];
+    let ref = "";
+    let net = "";
+    for (const part of parts) {
+      if (part.startsWith("g=")) continue;
+      const eq = part.indexOf("=");
+      if (eq > 0) {
+        const k = part.slice(0, eq);
+        const v = part.slice(eq + 1);
+        if ((k === "ref" || k === "symbol") && !ref) ref = v;
+        if (k === "net" && !net) net = v;
+        rows.push([k, v]);
+      } else {
+        rows.push([part, ""]);
+      }
+    }
+
+    const head = document.createElement("div");
+    head.className = "bp-v-info-head";
+    const titleEl = document.createElement("span");
+    titleEl.className = "bp-v-info-title";
+    titleEl.textContent = title;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "bp-v-info-x";
+    closeBtn.textContent = "×";
+    closeBtn.setAttribute("aria-label", "Clear selection");
+    closeBtn.addEventListener("click", clearProbe);
+    head.append(titleEl, closeBtn);
+
+    const grid = document.createElement("div");
+    grid.className = "bp-v-info-rows";
+    for (const [k, v] of rows) {
+      const chip = document.createElement("span");
+      chip.className = "bp-v-info-chip";
+      chip.textContent = v ? `${k}: ${v}` : k;
+      grid.append(chip);
+    }
+
+    infoEl.replaceChildren(head, ...(rows.length > 0 ? [grid] : []));
+    infoEl.hidden = false;
+    return { ref: ref || undefined, net: net || undefined };
+  }
+
+  async function onPick2D(hit: { at: number; idx: number; on?: [number, number] } | null): Promise<void> {
+    if (!hit) {
+      clearProbe();
+      return;
+    }
+    const key = Array.from(activeKeys)[0] || "";
+    if (!key) return;
+    const gen = watchGen;
+    try {
+      const res = await api.hub.rpc<{ info?: string }>("viewer.info", { key, at: hit.at, idx: hit.idx });
+      if (gen !== watchGen) return;
+      const info = typeof res.info === "string" ? res.info : "";
+      if (!info) {
+        clearProbe();
+        return;
+      }
+      const { ref, net } = renderProbeCard(info);
+      const opt = optimizeButtons(key, info, hit.on);
+      if (opt) infoEl.append(opt);
+      const queries: Array<[string, string]> = [];
+      if (ref) queries.push(["ref", ref]);
+      if (net) queries.push(["net", net]);
+      const allMatches: [number, number][] = [[hit.at, hit.idx]];
+      for (const [name, value] of queries) {
+        const probe = await api.hub.rpc<{ matches?: [number, number][] }>("viewer.probe", { key, name, value });
+        if (gen !== watchGen) return;
+        if (Array.isArray(probe.matches)) {
+          for (const m of probe.matches) allMatches.push(m);
+        }
+      }
+      plot2d?.setHighlights(allMatches);
+    } catch {
+      clearProbe();
+    }
+  }
+
+  function clearStage(): void {
+    activePane?.destroy();
+    activePane = null;
+    activeTerm?.destroy();
+    activeTerm = null;
+    plot2d?.destroy();
+    plot2d = null;
+    capture?.destroy();
+    capture = null;
+    solid3d?.destroy();
+    solid3d = null;
+    scWebEmbed?.destroy();
+    scWebEmbed = null;
+    scReady = false;
+    scSaving = false;
+    scInstallBarEl.hidden = true;
+    scInstallBarEl.replaceChildren();
+    stage.replaceChildren();
+    layersOpen = false;
+    layersPop.hidden = true;
+    infoEl.hidden = true;
+    infoEl.replaceChildren();
+    setBanner("", false);
+    setOverlay("none");
+  }
+
+  function clearPending(): void {
+    pendingQueue = [];
+    pendingBytes = 0;
+  }
+
+  async function startWatch(force: boolean, legacy = false): Promise<void> {
+    if (!threadId || !page) return;
+    const gen = ++watchGen;
+    activeKeys.clear();
+    watchPending = false;
+    clearPending();
+    clearStage();
+    renderHeader();
+    renderSolidBar();
+    renderHistoryBar();
+    if ((page === "board" || page === "schematic") && threadId) {
+      void loadHistoryRefs(threadId);
+    }
+
+    if (isNonPlotPane(page)) {
+      // Non-plot panes (Files, Diff, Review, Terminal) use their own data/1 RPCs directly.
+      void api.hub.rpc("viewer.watch", { thread: threadId, kind: "" }).catch(() => {});
+      if (page === "files") {
+        filesScope = "";
+        activePane = mountFilesPane(
+          stage,
+          api,
+          threadId,
+          (kind, relPath) => {
+            page = kind;
+            selectedPath = relPath;
+            if (kind === "mech") selectedMech = relPath;
+            void startWatch(false);
+          },
+          filesTarget,
+          (label) => { if (filesScope !== label) { filesScope = label; renderHeader(); } }
+        );
+      } else if (page === "diff") {
+        activePane = mountDiffPane(stage, api, threadId);
+      } else if (page === "review") {
+        activePane = mountReviewPane(stage, api, threadId);
+      } else if (page === "browser") {
+        activePane = mountBrowserPane(stage, api, threadId, header);
+      } else if (page === "terminal") {
+        setOverlay("loading", "Loading terminal…");
+        const termUrl = "/assets/terminal.js";
+        void import(/* @vite-ignore */ termUrl).then(
+          (mod: { mountTerminalPane?: (s: HTMLElement, a: ViewerHostApi, t: string, l: boolean) => { setTheme(l: boolean): void; destroy(): void } }) => {
+            if (gen !== watchGen) return;
+            setOverlay("none");
+            if (mod?.mountTerminalPane) {
+              activeTerm = mod.mountTerminalPane(stage, api, threadId, isLight());
+            } else {
+              setOverlay("error", "Terminal chunk missing", true);
+            }
+          },
+          (err: unknown) => {
+            if (gen !== watchGen) return;
+            setOverlay("error", err instanceof Error ? err.message : String(err), true);
+          }
+        );
+      }
+      return;
+    }
+
+    setOverlay("loading", "Loading…");
+
+    // Fetch project viewer metadata once per thread
+    if (!filesInfo.root) {
+      try {
+        const vf = await api.hub.rpc<ViewerFilesReply>("viewer.files", { thread: threadId });
+        if (gen !== watchGen) return;
+        filesInfo = vf || {};
+        renderHeader();
+      } catch {}
+    }
+
+    if (gen !== watchGen) return;
+    if (page === "gerbers" && filesInfo.hasGerbers === false) {
+      setOverlay("empty", "No Gerbers in this project", false);
+      return;
+    }
+
+    const light = isLight();
+    function createSolidViewer(container: HTMLElement): Solid3DViewer {
+      const viewer = new Solid3DViewer(container, {
+        onStatus: (msg, streaming) => {
+          if (streaming) {
+            setOverlay("none");
+            setBanner(msg, false);
+          } else if (msg) {
+            setOverlay("loading", msg);
+          } else {
+            setOverlay("none");
+            setBanner("", false);
+          }
+        },
+        onUserMove: () => void pauseFollowOnUserMove(),
+      });
+      viewer.setTheme(light);
+      return viewer;
+    }
+    if (page === "mech") {
+      try {
+        // an agent's viewer_show (selectedPath) names the file; else the one chosen here (this session, then this browser's last
+        // for the thread); the hub's catalog answers with the file it shows: that one if listed, else the project's default
+        if (selectedPath && isSolidCraftCad(selectedPath)) selectedMech = selectedPath;
+        const want = selectedMech || keptMech(threadId);
+        const ml = await api.hub.rpc<{ parts?: string[]; primary?: string; catalog?: MechCatalog | null }>("mech.list", {
+          thread: threadId,
+          path: want,
+        });
+        if (gen !== watchGen) return;
+        mechCat = ml.catalog && Array.isArray(ml.catalog.parts) ? ml.catalog : null;
+        if (mechCat) {
+          mechParts = (mechCat.parts || []).map((p) => p.value);
+          selectedMech = mechCat.rel || "";
+          if (selectedPath && isSolidCraftCad(selectedPath) && !mechParts.includes(selectedPath)) {
+            selectedMech = selectedPath;
+            mechParts = [selectedPath, ...mechParts];
+          }
+        } else {
+          mechParts = Array.isArray(ml.parts) ? ml.parts : [];
+          if (selectedPath && isSolidCraftCad(selectedPath)) {
+            selectedMech = selectedPath;
+            if (!mechParts.includes(selectedPath)) mechParts = [selectedPath, ...mechParts];
+          } else if (!selectedMech || !mechParts.includes(selectedMech)) {
+            selectedMech = ml.primary || mechParts[0] || "";
+          }
+        }
+        renderHeader();
+      } catch (err) {
+        if (gen !== watchGen) return;
+        if (mechParts.length === 0) {
+          setOverlay("error", err instanceof Error ? err.message : String(err), true);
+          return;
+        }
+      }
+      if (!selectedMech) {
+        setOverlay("empty", t("gpui.rail.no.mech", "No mechanical parts in this project"), false);
+        return;
+      }
+      // a design the hub could not read: its reason (file and line) in the page, never handed to the editor to fail again; the
+      // picker and the strip stay usable above it
+      if (mechCat && mechCat.role === "broken" && mechCat.rel === selectedMech) {
+        showBrokenMech(mechCat);
+        return;
+      }
+      lastGoodMech = selectedMech;
+      if (isSolidCraftCad(selectedMech)) {
+        try {
+          scWebStatus = await api.hub.rpc<SolidCraftWebStatus>("solidcraft.web.status", {});
+        } catch {
+          scWebStatus = null;
+        }
+        if (gen !== watchGen) return;
+        if (scWebStatus?.installed && mechMode === "solidcraft") {
+          void api.hub.rpc("viewer.watch", { thread: threadId, kind: "" }).catch(() => {});
+          solidBarEl.hidden = true;
+          scInstallBarEl.hidden = true;
+          setOverlay("loading", t("solidcraft.web.loading", "Loading SolidCraft Web…"));
+          scReady = false;
+          scWebEmbed = new SolidCraftWebEmbed(stage, threadId, selectedMech, light, Boolean(scWebStatus.copy), {
+            onStage: (scStage, detail, done, total) => {
+              if (gen !== watchGen || scReady) return;
+              const name = detail || basename(selectedMech);
+              let text = t("solidcraft.web.loading", "Loading SolidCraft Web…");
+              switch (scStage) {
+                case "fetch":
+                  text = t("solidcraft.web.stage.fetch", "Loading {name}…", { name });
+                  break;
+                case "engine":
+                  text = t("solidcraft.web.stage.engine.for", "Loading the CAD engine for {name}…", { name: basename(selectedMech) });
+                  break;
+                case "wasm":
+                  if (total > 0) {
+                    const pct = Math.min(100, Math.max(0, Math.round((done / total) * 100)));
+                    text = t("solidcraft.web.stage.wasm.for", "Loading the CAD engine for {name} ({pct}%)…", { name: basename(selectedMech), pct });
+                  } else {
+                    text = t("solidcraft.web.stage.engine.for", "Loading the CAD engine for {name}…", { name: basename(selectedMech) });
+                  }
+                  break;
+                case "init":
+                  text = t("solidcraft.web.stage.init", "Starting SolidCraft…");
+                  break;
+                case "links":
+                  text = t("solidcraft.web.stage.links", "Loading the files {name} links ({done} of {total})…", { name: basename(selectedMech), done, total });
+                  break;
+                case "open":
+                  text = t("solidcraft.web.stage.open", "Opening {name}…", { name });
+                  break;
+              }
+              setOverlay("loading", text);
+            },
+            onReady: () => {
+              if (gen !== watchGen) return;
+              scReady = true;
+              setOverlay("none");
+              setBanner("", false);
+              renderHeader();
+            },
+            onSaving: () => {
+              if (gen !== watchGen) return;
+              scSaving = true;
+              renderHeader();
+            },
+            onSaved: (savedPath) => {
+              if (gen !== watchGen) return;
+              scSaving = false;
+              renderHeader();
+              setBanner(t("solidcraft.web.saved", "Saved {name}", { name: basename(savedPath) }), false);
+            },
+            onError: (op, msg) => {
+              if (gen !== watchGen) return;
+              scSaving = false;
+              renderHeader();
+              setBanner(msg, true);
+              if (op === "boot") setOverlay("error", msg, true);
+            },
+          }, mechLinks());
+          renderHeader();
+          return;
+        }
+      }
+      solid3d = createSolidViewer(stage);
+      renderHeader();
+      renderSolidBar();
+      renderScInstallBar();
+    } else if (page === "3d" || page === "split") {
+      let model = stage;
+      if (page === "split") {
+        const pair = document.createElement("div");
+        pair.className = "bp-pcb-split";
+        const board = document.createElement("div");
+        model = document.createElement("div");
+        pair.append(board, model);
+        stage.append(pair);
+        plot2d = new Plot2DViewer(board, { onPick: hit => void onPick2D(hit) });
+        plot2d.setTheme(light);
+      }
+      const pcb = studioBoard(selectedPath, filesInfo.pcb);
+      if (!legacy && filesInfo.sexcrandr && pcb) {
+        setOverlay("none");
+        capture = studio(model, api.hub, threadId, pcb);
+        capture.start(() => { if (gen === watchGen) void startWatch(force, true); });
+        if (page === "3d") {
+          void api.hub.rpc("viewer.watch", {thread: threadId, kind: ""}).catch(() => {});
+          return;
+        }
+      } else {
+        solid3d = createSolidViewer(model);
+        renderSolidBar();
+      }
+    } else if (page === "board" || page === "schematic" || page === "gerbers") {
+      plot2d = new Plot2DViewer(stage, {
+        onMarkup: page==="gerbers" ? undefined : payload=>api.hub.rpc("viewer.redline",{thread:threadId,...payload}),
+        onPick: (hit) => void onPick2D(hit),
+        onUserMove: () => void pauseFollowOnUserMove(),
+      });
+      plot2d.setTheme(light);
+    } else {
+      setOverlay("empty", `${pageLabel(page)} is not available in this viewer`, false);
+      return;
+    }
+
+    const params: Record<string, unknown> = { thread: threadId };
+    if (force) params.force = true;
+
+    if (page === "mech") {
+      params.kind = "3d";
+      params.path = selectedMech;
+    } else {
+      params.kind = capture ? "board" : page;
+      if (page === "split" && viewerBoard(selectedPath) && !capture) params.board = selectedPath;
+      if (viewerBoard(selectedPath) && (page === "3d" || capture)) params.path = selectedPath;
+      if (selectedPath && (page === "board" || page === "schematic")) {
+        params.path = selectedPath;
+      }
+      if (page === "3d" && !force && solid3d) {
+        const kept = solid3d.keptToken();
+        if (kept) params.kept = kept;
+      }
+      if ((page === "board" || page === "schematic" || page === "gerbers") && !force && api.hub.hasFeature("keptChunks")) {
+        params.keptChunks = Array.from(chunkCache.keys());
+      }
+    }
+
+    watchPending = true;
+    compareKeyPrefix = "";
+    compareCommit = "";
+    compareFile = "";
+    activeCompareSig = "";
+    try {
+      const res = await api.hub.rpc<{ keys?: string[] }>("viewer.watch", params);
+      if (gen !== watchGen) return;
+      activeKeys = new Set(Array.isArray(res.keys) ? res.keys : []);
+      watchPending = false;
+      const queued = pendingQueue;
+      clearPending();
+      for (const item of queued) {
+        if (item.kind === "bin") handleBinary(item.buf);
+        else handlePlotNone(item.key, item.none, item.retryable, item.big);
+      }
+    } catch (err) {
+      if (gen !== watchGen) return;
+      watchPending = false;
+      activeKeys.clear();
+      clearPending();
+      const msg = err instanceof Error ? err.message : String(err);
+      const permanent = /no gerbers|not in this project|another machine/i.test(msg);
+      setOverlay(permanent ? "empty" : "error", msg, !permanent);
+    }
+  }
+
+  function handlePlotNone(key: string, none: string, retryable: boolean, big = false): void {
+    if (watchPending) {
+      if (pendingQueue.length < MAX_PENDING_FRAMES) {
+        pendingQueue.push({ kind: "none", key, none, retryable, big });
+      }
+      return;
+    }
+    if (!activeKeys.has(key)) {
+      if (matchesCompareKey(key, compareKeyPrefix, compareCommit, compareFile)) {
+        activeKeys.add(key);
+        compareKeyPrefix = "";
+        compareCommit = "";
+        compareFile = "";
+      } else {
+        return;
+      }
+    }
+    if (big) { setOverlay("error", none, false, key); return; }
+    setOverlay(retryable ? "error" : "empty", none || "Nothing to display", retryable);
+  }
+
+  function handleBinary(buf: ArrayBuffer): void {
+    if (!page) return;
+    if (watchPending) {
+      if (pendingQueue.length < MAX_PENDING_FRAMES && pendingBytes + buf.byteLength <= MAX_PENDING_BYTES) {
+        pendingQueue.push({ kind: "bin", buf });
+        pendingBytes += buf.byteLength;
+      }
+      return;
+    }
+    const bytes = new Uint8Array(buf);
+    if (!isPlotFrame(bytes) && !(bytes.length > 2 && bytes[0] >= 0xa0 && bytes[0] <= 0xb9)) return;
+    const decoded = decodeCbor(bytes);
+    if (!decoded || typeof decoded !== "object" || Array.isArray(decoded) || decoded instanceof Uint8Array) return;
+    const map = decoded as Record<string, CborValue>;
+    if (map.t !== "plot") return;
+    if (typeof map.offline === "boolean" && typeof map.link === "string") {
+      if (threadId.startsWith(`${map.link}~`)) {
+        if (map.offline) {
+          remoteOffline = typeof map.machine === "string" && map.machine ? map.machine : "Remote machine";
+          setBanner(`${remoteOffline} offline — showing last frame, reconnecting…`, false);
+          renderHistoryBar();
+        } else if (remoteOffline) {
+          remoteOffline = "";
+          setBanner("", false);
+          renderHistoryBar();
+        }
+      }
+      return;
+    }
+    const key = typeof map.key === "string" ? map.key : "";
+    if (!key) return;
+    if (!activeKeys.has(key)) {
+      if (matchesCompareKey(key, compareKeyPrefix, compareCommit, compareFile)) {
+        activeKeys.add(key);
+        compareKeyPrefix = "";
+        compareCommit = "";
+        compareFile = "";
+      } else {
+        return;
+      }
+    }
+    if (remoteOffline) {
+      remoteOffline = "";
+      setBanner("", false);
+      renderHistoryBar();
+    }
+
+    if (page === "split" && key.startsWith("1|")) return;
+    if (typeof map.none === "string") {
+      handlePlotNone(key, map.none, map.retryable === 1 || (map.retryable as unknown) === true, (map.big as unknown) === true);
+      return;
+    }
+
+    if (map.mesh instanceof Uint8Array || map.parts) {
+      solid3d?.handleFrame(map);
+      return;
+    }
+
+    const prev = heldChunks.get(key) || [];
+    const frame = decodePlot2DFrame(map, prev, chunkCache);
+    heldChunks.set(key, frame.chunks);
+    setOverlay("none");
+    setBanner(frame.note, frame.warn);
+
+    if (plot2d) {
+      activePlotKey = frame.key;
+      plot2d.setFrame(frame);
+      const present = plot2d.presentMask();
+      if (present !== layerPresent && isLayerPage(page)) {
+        layerPresent = present;
+        void syncLayers("", "");
+      }
+    }
+  }
+
+  const unsubBinary = api.hub.onBinary(handleBinary);
+  const unsubFrame = api.hub.onFrame((f) => {
+    if (f.t === "plot" && typeof f.offline === "boolean" && typeof f.link === "string") {
+      if (threadId.startsWith(`${f.link}~`)) {
+        if (f.offline) {
+          remoteOffline = typeof f.machine === "string" && f.machine ? f.machine : "Remote machine";
+          setBanner(`${remoteOffline} offline — showing last frame, reconnecting…`, false);
+          renderHistoryBar();
+        } else if (remoteOffline) {
+          remoteOffline = "";
+          setBanner("", false);
+          renderHistoryBar();
+        }
+      }
+      return;
+    }
+    if (f.t === "plot" && typeof f.none === "string" && typeof f.key === "string") {
+      handlePlotNone(f.key, f.none, f.retryable === true);
+    }
+  });
+  const unsubLocale = onLocaleChange(() => {
+    if (page) renderHeader();
+  });
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key === "Escape" && page && !infoEl.hidden) {
+      clearProbe();
+    }
+  };
+  window.addEventListener("keydown", onKeyDown);
+
+  return {
+    open(kind: string, nextThread: string, target?: { path?: string; line?: number }) {
+      if (nextThread !== threadId) {
+        threadId = nextThread;
+        if (remoteOffline) {
+          remoteOffline = "";
+          setBanner("", false);
+        }
+        filesInfo = {};
+        mechParts = [];
+        selectedMech = "";
+        mechCat = null;
+        heldChunks.clear();
+        followOn = false;
+        followPaused = false;
+        followSeq = 0;
+        layerOwn = 0;
+        layerFocus = "";
+        layerPresent = 0;
+        lastLayers = null;
+        if (api.hub.hasFeature("follow")) {
+          void api.hub
+            .rpc<{ on?: boolean; paused?: boolean; seq?: number }>("viewer.follow", { thread: nextThread })
+            .then((f) => {
+              if (nextThread !== threadId) return;
+              followOn = !!f.on;
+              followPaused = !!f.paused;
+              followSeq = Number(f.seq) || 0;
+              if (page) renderHeader();
+            })
+            .catch(() => {});
+        }
+      }
+      if (kind !== page) {
+        stopHistoryPlay();
+        history.goLive();
+        layerOwn = 0;
+        layerFocus = "";
+        layerPresent = 0;
+        lastLayers = null;
+      }
+      // Rule (3): switching pages sends the destination page's viewer.watch directly (no separate stop first).
+      page = kind;
+      selectedPath = target?.path ?? "";
+      filesTarget = kind === "files" && target?.path ? { path: target.path, line: target.line } : undefined;
+      if (kind === "mech" && selectedPath) selectedMech = selectedPath;
+      void startWatch(false);
+    },
+    reconcileHas(has: RailHas) {
+      if (page && !pageHasBacking(page, has)) {
+        api.closeViewer();
+      }
+    },
+    refreshHeader() {
+      if (page) renderHeader();
+    },
+    close() {
+      watchGen++;
+      watchPending = false;
+      stopHistoryPlay();
+      stopScInstallPoll();
+      compareMenuOpen = false;
+      compareKeyPrefix = "";
+      compareCommit = "";
+      compareFile = "";
+      activeCompareSig = "";
+      history.goLive();
+      solidBarEl.hidden = true;
+      scInstallBarEl.hidden = true;
+      historyBarEl.hidden = true;
+      clearPending();
+      if (threadId) {
+        void api.hub.rpc("viewer.watch", { thread: threadId, kind: "" }).catch(() => {});
+      }
+      page = "";
+      selectedPath = "";
+      filesTarget = undefined;
+      activeKeys.clear();
+      clearStage();
+      // Keep listeners alive for subsequent opens; app.ts keeps the mounted controller for the session.
+      void unsubBinary;
+      void unsubFrame;
+      void unsubLocale;
+      void themeObs;
+    },
+  };
+}

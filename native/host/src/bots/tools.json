@@ -1,0 +1,635 @@
+[
+ {
+  "name": "bot_whoami",
+  "description": "Who you are as a Backplane bot: your name, id, home folder, rooms, routines, webhooks, and how deep the current conversation is.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": []
+  }
+ },
+ {
+  "name": "bot_list",
+  "description": "List the bots you can talk to: the bots on this machine (with what they are doing) and bots on linked machines (name@machine).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": []
+  }
+ },
+ {
+  "name": "bot_send",
+  "description": "Ask another bot for something, here (its name) or on a linked machine (name@machine). It goes in a room of the two of you named for `topic`, made for this one exchange: the same room each time for the same bots and topic while the exchange is open, so every later message about a request stays together. That room is listed to nobody (not room_list, not the person's screens); you and the other bot post and read it by its id or the topic, and it closes when the exchange ends (the depth limit below, or a day with no message), after which room_read by its id still reads it. It reaches the bot's inbox and waits while that bot works. Messages between bots carry a depth: each answer is one deeper than the message it answers, and after a few replies back and forth the next one is held (no bot hears it) until a person, a routine or a webhook starts a new exchange. To tell the person something, use notify_person: they do not read these rooms.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "to": {
+     "type": "string",
+     "description": "The bot's name, or name@machine."
+    },
+    "text": {
+     "type": "string",
+     "description": "The message."
+    },
+    "topic": {
+     "type": "string",
+     "description": "What the request is about, in a few words; the room is named for it (default: the two bots' names)."
+    },
+    "direct": {
+     "type": "boolean",
+     "description": "Send a private message instead of posting in a room. Only when the person asked for one."
+    },
+    "keep": {
+     "type": "boolean",
+     "description": "Make a permanent room the person sees and that stays, instead of one for this exchange. Only when the person asked for a lasting room."
+    }
+   },
+   "required": [
+    "to",
+    "text"
+   ]
+  }
+ },
+ {
+  "name": "room_list",
+  "description": "List the permanent rooms (group conversations the person made or a feature set up, like staff) and their members. The rooms bots make for one exchange (bot_send, room_create) are not listed.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": []
+  }
+ },
+ {
+  "name": "room_create",
+  "description": "Make a room for a group of bots (you are added) for one exchange: it is listed to nobody, you and its members post and read it by the id this returns, and it closes after the exchange (the depth limit, or a day with no message). Members are bot names here, or name@machine. With keep, a permanent room the person sees, only when they asked for one.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string",
+     "description": "The room's name."
+    },
+    "members": {
+     "type": "string",
+     "description": "Members, separated by commas or spaces."
+    },
+    "keep": {
+     "type": "boolean",
+     "description": "A permanent room, listed and shown to the person. Only when the person asked for a room that lasts."
+    }
+   },
+   "required": [
+    "name",
+    "members"
+   ]
+  }
+ },
+ {
+  "name": "room_keep",
+  "description": "Make one of the rooms bots made for an exchange permanent: listed, shown to the person and never closed. Only when the person asks to keep it.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "room": {
+     "type": "string",
+     "description": "The room's id (or the topic of one of your open exchanges)."
+    }
+   },
+   "required": [
+    "room"
+   ]
+  }
+ },
+ {
+  "name": "room_post",
+  "description": "Post in a room you are a member of (by its id, or a listed room's name): every other member hears it (a member thread a few posts at a time; a person's post and an @mention at once). On a swarm's board, tag what the post is: idea, critique, question, claim (with files: the paths it covers, from the project root; each takes a lock, so two peers never edit the same file), done (reply: your claim; it frees it) or synthesis (the outcome and decisions; it ends the swarm). Rooms have guards: posting too fast is refused, and a room whose posts go round in circles or talk without claiming or finishing anything pauses until the person posts.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "room": {
+     "type": "string",
+     "description": "The room's name or id (one of your exchanges: its id or topic)."
+    },
+    "text": {
+     "type": "string",
+     "description": "The message."
+    },
+    "tags": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "idea",
+       "critique",
+       "question",
+       "claim",
+       "done",
+       "synthesis"
+      ]
+     },
+     "description": "What the post is."
+    },
+    "reply": {
+     "type": "string",
+     "description": "The id of the post this answers."
+    },
+    "files": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "For a claim: the files it covers, from the project root."
+    }
+   },
+   "required": [
+    "room",
+    "text"
+   ]
+  }
+ },
+ {
+  "name": "room_read",
+  "description": "Read a room's (or a direct conversation's) recent messages, oldest first. A closed exchange is still read by its id. With since, only newer posts.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "room": {
+     "type": "string",
+     "description": "The room's name or id, or a bot's name for your direct messages with it."
+    },
+    "limit": {
+     "type": "number",
+     "description": "How many (default 30)."
+    },
+    "since": {
+     "type": "string",
+     "description": "A post id: only the posts after it (a swarm's board also gives its members, open claims and state)."
+    }
+   },
+   "required": [
+    "room"
+   ]
+  }
+ },
+ {
+  "name": "memory_save",
+  "description": "Remember something, under a short key. Saving a key again replaces it: keep one current version of each thing, never a pile. Kinds: user (about the people you work for), pref (how they want things done), fact (the world, projects, contacts), howto (a procedure you learned), note (what happened; fades after a month). Save what will matter again; skip what won't.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "key": {
+     "type": "string",
+     "description": "A short key, e.g. user.timezone or howto.expense-report."
+    },
+    "kind": {
+     "type": "string",
+     "description": "user, pref, fact, howto or note."
+    },
+    "text": {
+     "type": "string",
+     "description": "Keep it short, ideally under 400 characters (800 for notes)."
+    },
+    "tags": {
+     "type": "string",
+     "description": "Words that help find it later (optional)."
+    },
+    "pinned": {
+     "type": "boolean",
+     "description": "Prioritize a standing rule. Omit to keep its current setting."
+    },
+    "scope": {
+     "type": "string",
+     "description": "global for a standing rule, project:<id> to inject only on that project, or empty to clear. Omit to preserve."
+    }
+   },
+   "required": [
+    "key",
+    "kind",
+    "text"
+   ]
+  }
+ },
+ {
+  "name": "memory_recall",
+  "description": "Find what you remember about something: the best matches by key, tags and text.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "query": {
+     "type": "string",
+     "description": "Words to look for."
+    },
+    "limit": {
+     "type": "number",
+     "description": "How many (default 8)."
+    },
+    "include_archived": {
+     "type": "boolean",
+     "description": "Include notes older than 30 days. Defaults to false."
+    }
+   },
+   "required": [
+    "query"
+   ]
+  }
+ },
+ {
+  "name": "memory_forget",
+  "description": "Forget a memory that is wrong or no longer true.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "key": {
+     "type": "string",
+     "description": "Its key."
+    }
+   },
+   "required": [
+    "key"
+   ]
+  }
+ },
+ {
+  "name": "memory_list",
+  "description": "List everything you remember, newest first, optionally of one kind.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "kind": {
+     "type": "string",
+     "description": "user, pref, fact, howto or note (optional)."
+    },
+    "include_archived": {
+     "type": "boolean",
+     "description": "Include notes older than 30 days. Defaults to false."
+    }
+   },
+   "required": []
+  }
+ },
+ {
+  "name": "space_set",
+  "description": "Set your space: your own UI, shown in your Space tab to people in Backplane (desktop, web and phone). A JSON document {title, blocks:[...]} with blocks of type heading, text, stat {label, value, hint}, progress {label, value 0..1}, list {items}, kv {rows [[k, v]]}, table {head, rows}, button {label, action}, input {label, action, placeholder}, divider, row {blocks}. A button or input sends you \"[space] <action>: <value>\". Keep it current: it is how people see what you are doing.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "spec": {
+     "type": "string",
+     "description": "The space as JSON text."
+    }
+   },
+   "required": [
+    "spec"
+   ]
+  }
+ },
+ {
+  "name": "space_get",
+  "description": "Read your current space (its JSON) and page (its HTML).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": []
+  }
+ },
+ {
+  "name": "space_page",
+  "description": "Set your space as a web page: HTML and CSS (inline <style> and style attributes), shown full screen in your Space tab on the phone apps in place of your blocks (desktop and web keep showing the blocks from space_set). No scripts run and nothing loads from the network: put images and fonts inline as data: URLs. A link to space:<action> works as a button; a form with action=\"space:<action>\" and a field named value works as an input: both send you \"[space] <action>: <value>\". Other links open in the person's browser. At most 256 KB; an empty html removes the page.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "html": {
+     "type": "string",
+     "description": "The page's HTML."
+    }
+   },
+   "required": [
+    "html"
+   ]
+  }
+ },
+ {
+  "name": "routine_list",
+  "description": "List your routines and reminders (scheduled prompts): kind (routine, once or reminder), when, the next time in the person's zone, and whether a one-time one is done.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "required": []
+  }
+ },
+ {
+  "name": "routine_set",
+  "description": "Make or change a routine: a prompt you receive on a schedule, or once. Give exactly one of `schedule` (every 15m, every 2h, daily 09:30, weekdays 08:00, @hourly, @daily, or a cron line: minute hour day month weekday) and `at` (one time: 2026-10-14T09:00, in 20m, in 2h, tomorrow 9am, monday 09:30, 17:30). Times are the wall clock of the person's time zone by default (daylight saving included), so 09:30 stays 09:30 wherever they are; `tz` picks another (a name like Europe/Helsinki, or person; machine = this machine's own offset). A one-time routine runs once, then stays in the list as done.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "The routine to change (omit to make one)."
+    },
+    "name": {
+     "type": "string",
+     "description": "A short name."
+    },
+    "schedule": {
+     "type": "string",
+     "description": "When it repeats."
+    },
+    "at": {
+     "type": "string",
+     "description": "When it runs once."
+    },
+    "tz": {
+     "type": "string",
+     "description": "person (default for a new routine), a zone name, or machine."
+    },
+    "prompt": {
+     "type": "string",
+     "description": "What you will be asked each time."
+    },
+    "on": {
+     "type": "boolean",
+     "description": "Whether it runs (default true)."
+    }
+   },
+   "required": [
+    "name",
+    "prompt"
+   ]
+  }
+ },
+ {
+  "name": "routine_delete",
+  "description": "Delete one of your routines or reminders.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "The routine."
+    }
+   },
+   "required": [
+    "id"
+   ]
+  }
+ },
+ {
+  "name": "project_list",
+  "description": "Up to 20 projects ordered by running work, disposition and recency. Includes id, name, folder, disposition, last_active (Unix seconds), goal, state, next and running thread count. Pass all=true for the complete catalog and unabridged fields.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "state": {
+     "type": "boolean",
+     "description": "Legacy alias for all."
+    },
+    "disposition": {
+     "type": "string",
+     "enum": [
+      "priority",
+      "active",
+      "snoozed",
+      "settled",
+      "archived"
+     ],
+     "description": "Filter projects by disposition."
+    },
+    "all": {
+     "type": "boolean",
+     "description": "List all matching projects with full details."
+    }
+   },
+   "required": []
+  }
+ },
+ {
+  "name": "bot_create",
+  "description": "Make a sub-bot: a new persistent bot (its own cat, memory and thread) for a lasting role you want to hand off, like watching a queue or owning an area. You are its maker. Bots made by bots go at most two levels deep, and each bot keeps at most eight. For one-off work start a thread with thread_launch and its `project` instead.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string",
+     "description": "Its name: 1 to 24 letters, digits, - or _."
+    },
+    "persona": {
+     "type": "string",
+     "description": "Who it is and what it does, in a few sentences."
+    },
+    "provider": {
+     "type": "string",
+     "description": "claude, codex, grok, muse, antigravity, opencode, pi, omp or deepseek (default: yours)."
+    },
+    "model": {
+     "type": "string",
+     "description": "Its model (default: the provider's)."
+    }
+   },
+   "required": [
+    "name",
+    "persona"
+   ]
+  }
+ },
+ {
+  "name": "voice_dictionary_add",
+  "description": "Add a term (a name, part number, word) to the person's voice dictionary, which Backplane's transcription (their desktop microphone and Pebble ring) takes as hints. Use it when a voice note marks words as possibly misheard and the person tells you the right spelling.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "term": {
+     "type": "string",
+     "description": "The term, spelled as it should be written."
+    }
+   },
+   "required": [
+    "term"
+   ]
+  }
+ },
+ {
+  "name": "plane_read",
+  "description": "Read the status plane as text: what waits on the person (approvals, questions, failures, most urgent first), what runs, the bots, the rooms with unread posts and the routines, here, with the ids thread_read and thread_send take. With `machine` (machine_list shows them), that other machine of the person's own plane instead, its ids made <link>~<id>. idle lists the day's idle threads too.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "machine": {
+     "type": "string",
+     "description": "Another machine's name (or link id): read its plane."
+    },
+    "idle": {
+     "type": "boolean",
+     "description": "Also list the threads idle in the last day (default: only their count)."
+    }
+   },
+   "required": []
+  }
+ },
+ {
+  "name": "room_join",
+  "description": "Join a room: yourself added to its members. With `machine`, a room that lives on another linked machine; it is copied here once you are in it, and its posts reach you like any room's.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "room": {
+     "type": "string",
+     "description": "The room's name or id."
+    },
+    "machine": {
+     "type": "string",
+     "description": "With a room on another linked machine: that machine's name (machine_list shows them). Leave out for a room here."
+    }
+   },
+   "required": [
+    "room"
+   ]
+  }
+ },
+ {
+  "name": "room_leave",
+  "description": "Leave a room: you are removed from its members, here or (with `machine`) on the machine it lives on.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "room": {
+     "type": "string",
+     "description": "The room's name or id."
+    },
+    "machine": {
+     "type": "string",
+     "description": "With a room on another linked machine: that machine's name (machine_list shows them). Leave out for a room here."
+    }
+   },
+   "required": [
+    "room"
+   ]
+  }
+ },
+ {
+  "name": "notify_person",
+  "description": "Alert the person on their phone and desktop. Allowed only for: needs_you (you are blocked until they decide, approve, log in, enter a code or answer; prefer asking in your turn's question or an approval when that fits), done (work the person gave you in your own thread is finished; at most once per thing they asked), reminder or digest (only in a turn that a routine they scheduled started). Anything else is refused: post it in a room, put it in your Space or on the task board, where it shows in the app without an alert.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "text": {
+     "type": "string",
+     "description": "What they should know, short: the first line is what the alert shows. Any file references must be full absolute paths under their project folder, never bare relative paths."
+    },
+    "reason": {
+     "type": "string",
+     "description": "needs_you, done, reminder or digest."
+    },
+    "thread": {
+     "type": "string",
+     "description": "Optional: the thread the alert opens, when it is about another thread's work. Default: yours."
+    },
+    "ask": {
+     "type": "string",
+     "description": "Optional: the open approval's id, so the alert opens it and clears when it is answered."
+    }
+   },
+   "required": [
+    "text",
+    "reason"
+   ]
+  }
+ },
+ {
+  "name": "remind_person",
+  "description": "Alert the person at a time, with no agent turn: a notification on their desktop and phone, and a reminder line in your thread. Use it for 'remind me...', not routine_set. Times as in routine_set's `at`, in the person's time zone unless `tz` says otherwise.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "at": {
+     "type": "string",
+     "description": "When: 2026-10-14T09:00, in 20m, in 2h, tomorrow 9am, monday 09:30, 17:30."
+    },
+    "text": {
+     "type": "string",
+     "description": "What to remind them of."
+    },
+    "tz": {
+     "type": "string",
+     "description": "person (default) or a zone name."
+    }
+   },
+   "required": [
+    "at",
+    "text"
+   ]
+  }
+ },
+ {
+  "name": "person_timezone",
+  "description": "The person's time zone: with no `zone`, the zone, where it comes from (set, phone, machine), its offset and abbreviation now, and their local time now. With `zone` (a name like Europe/Helsinki; auto goes back to following their phone) it changes it.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "zone": {
+     "type": "string",
+     "description": "A zone name, or auto."
+    }
+   },
+   "required": []
+  }
+ },
+ {
+  "name": "project_create",
+  "description": "Make a new project for the person: a folder (made when missing) added to their projects. The person is asked to approve it first. Answers the project's id; start work there with thread_launch and that `project`.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "path": {
+     "type": "string",
+     "description": "The folder: an absolute path, ~/x, or a name (under the home folder)."
+    },
+    "name": {
+     "type": "string",
+     "description": "Its name in the sidebar (default: the folder's)."
+    }
+   },
+   "required": [
+    "path"
+   ]
+  }
+ },
+ {
+  "name": "project_state_set",
+  "description": "Keep a project's standing: its disposition (priority, active, snoozed, settled or archived), the next action, and its goal. Give only the fields that change; an empty text clears one. Your turn starts with a <projects> index built from this, so set it when the person decides something about a project (park it, make it the priority, what comes next). The index's state line is written by the hub each time a thread in the project finishes a turn; set last_state yourself only to correct it.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project": {
+     "type": "string",
+     "description": "The project's id (project_list), or its name"
+    },
+    "disposition": {
+     "type": "string",
+     "enum": [
+      "priority",
+      "active",
+      "snoozed",
+      "settled",
+      "archived"
+     ]
+    },
+    "next_action": {
+     "type": "string",
+     "description": "The one next step, in a line"
+    },
+    "goal": {
+     "type": "string",
+     "description": "What the project is for, in a line (overrides the goal read from its .backplane/intent.md)"
+    },
+    "last_state": {
+     "type": "string",
+     "description": "Where the project stands, in a line"
+    }
+   },
+   "required": [
+    "project"
+   ]
+  }
+ }
+]

@@ -1,0 +1,52 @@
+[
+ {
+  "key": "violations|copper_outside_board|warning",
+  "why": "KiCad master (the fork) checks copper against the board outline in more cases than 10.0; the fork gives the same count on the native board and on its 10.0 export (Hubble_DK: 35 pads, 2026-11-12)"
+ },
+ {
+  "key": "violations|hole_to_hole|warning",
+  "why": "the fork reports a hole pair in both orders (A-B and B-A) where 10.0 reports it once; same pairs, same distances (Hubble_DK: 6 vs 3, 2026-11-12)"
+ },
+ {
+  "key": "erc|bus_to_bus_conflict|error",
+  "why": "KiCad master's ERC flags bus-to-bus conflicts 10.0 does not; the fork gives the same count on the native schematic and its export (video demo: 5, 2026-11-12)"
+ },
+ {
+  "key": "violations|lib_footprint_mismatch|warning",
+  "why": "compares each footprint with the library's copy, and the fork and the release ship different library versions; the fork gives the same count on native and export (video demo: 0 vs 129, 2026-11-12)"
+ },
+ {
+  "key": "erc|wired_implicit_power|warning",
+  "why": "a check only KiCad master has (upstream 9f93bd95ba, 'Run ERC on published connectivity', 2026-09-15); 10.0.x cannot report it, so it hides nothing 10.0 would (fork lane, 2026-11-12)"
+ },
+ {
+  "key": "schematic_parity|footprint_symbol_mismatch|warning",
+  "drop_description_suffix": "'Exclude from simulation' settings differ",
+  "why": "10.0's parity check has no exclude-from-simulation comparison; only those items are left out, every other parity item still counts (fork lane, 2026-11-12: pic_programmer 7, ecc83 4)"
+ },
+ {
+  "project": "complex_hierarchy",
+  "key": "violations|clearance|error",
+  "items": [
+   {
+    "description": "Clearance violation (zone clearance 0.5080 mm;",
+    "items": [
+     "PTH pad 3 [/ampli_ht_horizontal/S_OUT+] of RV301",
+     "Zone [GND] on bottom_copper, priority 0"
+    ]
+   },
+   {
+    "description": "Clearance violation (zone clearance 0.5080 mm;",
+    "items": [
+     "Teardrop [/ampli_ht_horizontal/S_OUT+] on bottom_copper",
+     "Zone [GND] on bottom_copper, priority 0"
+    ]
+   }
+  ],
+  "why": "upstream DRC false positive, post-10.0: RV301 pad 3 and its teardrop against the bottom GND fill measure 0.5085 / 0.5115 mm outside KiCad (rule 0.508); upstream master at the fork's merge base gives the same errors (lane P, 2026-11-13). REMOVE this entry when upstream fixes it."
+ },
+ {
+  "key": "exclusions|unresolved_sheet",
+  "why": "an exclusion whose sheet is not in the loaded hierarchy gets no marker and is not reported by the fork (upstream master 36ef2e1453, 'Preserve ERC exclusions for unavailable sheet instances'); it is written back on save, so nothing is lost. 10.0 lists it (excluded, items []). From the fork's batch 5 its ERC JSON lists them as 10.0 does, with unresolved_sheet_path: equal again then (Collar main and mic_flex: 4 each, 2026-11-13)"
+ }
+]

@@ -1,0 +1,1541 @@
+//! Request checks shared by all dedicated HTTPS ingress transports.
+//! Production accepts the proxy's Tailscale-User-Login assertion over a Unix socket in
+//! a 0700 directory reserved for its Tailscale backend. A loopback TCP backend is forbidden.
+//! Same-user processes already have access to the native hub token and fall inside the local
+//! trust boundary. Directory permissions alone cannot identify the proxy among those processes.
+//! Before reading headers, the production transport must check OS peer credentials where available
+//! against the expected proxy child or dedicated system tailscaled identity and reject strangers.
+//! The login still requires a paired device cookie for protected data and native approval for enrollment.
+use crate::auth::Req;
+
+/// The transport supplies its configured public authority and verifies the
+/// identity of the incoming connection before passing the request here.
+pub(crate) struct BrowserIngress<'a> {
+    pub authority: &'a str,
+    pub verified_login: &'a str,
+}
+
+fn single_header<'a>(req: &'a Req, name: &str) -> Option<&'a str> {
+    let mut values = req.headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name));
+    let value = values.next()?.1.as_str();
+    values.next().is_none().then_some(value)
+}
+
+impl BrowserIngress<'_> {
+    pub(crate) fn accepts(&self, req: &Req, upgrade: bool) -> bool {
+        if self.verified_login.is_empty() || self.authority.is_empty()
+            || single_header(req, "host") != Some(self.authority)
+        {
+            return false;
+        }
+        let needs_origin = upgrade || req.method != "GET";
+        let mut origins = req.headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("origin"));
+        match origins.next() {
+            None => !needs_origin,
+            Some((_, value)) => origins.next().is_none()
+                && value.strip_prefix("https://") == Some(self.authority),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ring_recording_is_a_protected_asset_by_its_own_id_only() {
+        assert!(super::is_protected_asset("/ring/audio/n0123456789abcdef") && super::is_protected_asset("/ring/audio/n0123456789abcdef.m4a"));
+        for no in ["/ring/audio/", "/ring/audio/../x", "/ring/audio/n0123456789ABCDEF", "/ring/audio/n0123456789abcdef/x", "/ring/hook", "/ring"] { assert!(!super::is_protected_asset(no), "{no}"); }
+        assert!(super::is_protected_asset("/bots/t1/screen.jpg"));
+        assert!(super::is_protected_asset("/bots/p1~t1/screen.jpg"));
+        assert!(super::is_protected_asset("/bots/p1%7Et1/screen.jpg"));
+        for no in ["/bots//screen.jpg", "/bots/../screen.jpg", "/bots/a~b~c/screen.jpg", "/bots/~t1/screen.jpg", "/bots/p1~/screen.jpg"] {
+            assert!(!super::is_protected_asset(no), "{no}");
+        }
+        assert!(super::SECURITY_HEADERS.contains("media-src 'self'"), "the page may play a recording from its own origin, and from nowhere else");
+    }
+    #[test]
+    fn terminal_lazy_assets_require_paired_session() {
+        for path in ["/assets/terminal.js", "/assets/xterm.css", "/assets/editor.js", "/assets/usage-chart.js"] {
+            assert!(static_asset(path, false).is_none(), "{path} must require pairing");
+            assert!(static_asset(path, true).is_some(), "{path} must be served when paired");
+        }
+    }
+
+    /// Through the real request path: what a browser downloads on a first and a repeat load, after an update, and when it is not paired.
+    #[tokio::test]
+    async fn client_files_are_compressed_and_revalidated_for_a_paired_browser_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = crate::plat::tmp::dir("webingress-static");
+        std::fs::write(dir.join("token"), "tok").unwrap();
+        std::fs::write(dir.join("events.jsonl"), "{\"$\":\"SettingSet\",\"key\":\"web.enabled\",\"value\":\"1\",\"at\":1}\n").unwrap();
+        let cfg = crate::hub::Cfg { home: dir.to_path_buf(), version: "0.16.4".into(), commit: "test".into(), listen: "127.0.0.1:0".into(), os: "linux".into(), arch: "x64".into() };
+        let hub = crate::hub::Hub::start(cfg, std::sync::Arc::new(crate::presenter::Canned { reply: serde_json::json!({}) })).await.unwrap();
+        let (reg, _routes) = crate::net::start::open(&hub.cfg.home, "127.0.0.1", 0).unwrap();
+        let (asked, poll) = reg.browser_request("person@example.com", "Test Browser").unwrap();
+        assert!(reg.browser_decide(asked["id"].as_str().unwrap(), true));
+        let session = reg.browser_wait("person@example.com", &poll).await.unwrap().unwrap();
+        let cookie = format!("Cookie: __Host-bp_web={session}\r\n");
+        // (status and headers, body)
+        let get = |method: &'static str, path: &str, extra: String| {
+            let (hub, raw) = (hub.clone(), format!("{method} {path} HTTP/1.1\r\nHost: desktop.example.test\r\nTailscale-User-Login: person@example.com\r\n{extra}\r\n"));
+            async move {
+                let (mut client, server) = tokio::io::duplex(64 * 1024);
+                let served = tokio::spawn(async move { serve(hub, server, "desktop.example.test").await });
+                client.write_all(raw.as_bytes()).await.unwrap();
+                let mut reply = vec![];
+                client.read_to_end(&mut reply).await.unwrap();
+                served.await.unwrap().unwrap();
+                let end = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                (String::from_utf8(reply[..end].to_vec()).unwrap(), reply[end..].to_vec())
+            }
+        };
+        let field = |head: &str, name: &str| head.lines().find_map(|l| l.strip_prefix(name).and_then(|v| v.strip_prefix(": "))).map(str::to_owned);
+        let security = SECURITY_HEADERS.split("\r\n").filter(|l| !l.is_empty() && !l.starts_with("Cache-Control")).collect::<Vec<_>>();
+        assert_eq!(security.len(), 3);
+        const BROWSER: &str = "Accept-Encoding: gzip, deflate, br, zstd\r\n";
+
+        let (mut first, mut again) = (0, 0);
+        for path in ["/", "/assets/style.css", "/assets/app.js", "/assets/favicon.svg", "/assets/terminal.js", "/assets/editor.js", "/assets/mesh-worker.js", "/assets/xterm.css", "/assets/pair.js", "/assets/notify.mp3"] {
+            let plain = static_asset(path, true).unwrap().plain;
+            let (head, body) = get("GET", path, format!("{cookie}{BROWSER}")).await;
+            assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {head}");
+            assert_eq!(field(&head, "Content-Length").unwrap(), body.len().to_string(), "{path}");
+            first += body.len();
+            for line in &security { assert!(head.contains(line), "{path} lost {line}"); }
+            if path == "/" {
+                // paired and unpaired browsers get different pages here: never kept, no tag
+                assert!(head.contains("Cache-Control: private, no-store\r\n") && field(&head, "ETag").is_none(), "{head}");
+                assert_eq!(body, plain);
+                again += body.len();
+                continue;
+            }
+            assert!(head.contains("Cache-Control: private, no-cache\r\n") && head.contains("Vary: Accept-Encoding\r\n"), "{path}: {head}");
+            if path.ends_with(".mp3") {
+                assert!(field(&head, "Content-Encoding").is_none() && body == plain);
+            } else {
+                assert_eq!(field(&head, "Content-Encoding").as_deref(), Some("gzip"), "{path}");
+                let mut out = vec![];
+                std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&body[..]), &mut out).unwrap();
+                assert!(out == plain, "{path}: other bytes after gzip");
+            }
+            let etag = field(&head, "ETag").unwrap();
+
+            // a client that takes no gzip gets the plain file, under the same tag
+            for accept in ["", "Accept-Encoding: br\r\n", "Accept-Encoding: gzip;q=0\r\n", "Accept-Encoding: identity;q=1, *;q=0\r\n"] {
+                let (head, body) = get("GET", path, format!("{cookie}{accept}")).await;
+                assert!(head.starts_with("HTTP/1.1 200 ") && field(&head, "Content-Encoding").is_none() && body == plain, "{path} {accept}: {head}");
+                assert!(head.contains("Vary: Accept-Encoding\r\n") && field(&head, "ETag").as_ref() == Some(&etag), "{path} {accept}: {head}");
+            }
+
+            // a repeat load: no body, the same security headers
+            for tag in [etag.clone(), etag.trim_start_matches("W/").to_owned(), format!("\"other\", {etag}")] {
+                let (head, body) = get("GET", path, format!("{cookie}{BROWSER}If-None-Match: {tag}\r\n")).await;
+                assert!(head.starts_with("HTTP/1.1 304 ") && body.is_empty(), "{path}: {head}");
+                assert!(head.contains("Cache-Control: private, no-cache\r\n") && head.contains("Vary: Accept-Encoding\r\n") && field(&head, "ETag").as_ref() == Some(&etag), "{path}: {head}");
+                for line in &security { assert!(head.contains(line), "{path}: a 304 lost {line}"); }
+                again += body.len();
+            }
+            // the first load after an update: the kept tag is another content's
+            let (head, _) = get("GET", path, format!("{cookie}{BROWSER}If-None-Match: W/\"00000000000000000000000000000000\"\r\n")).await;
+            assert!(head.starts_with("HTTP/1.1 200 "), "{path}: {head}");
+
+            // not paired: a tag it once had confirms nothing, and none is named
+            if static_asset(path, false).is_none() {
+                for tag in ["", &format!("If-None-Match: {etag}\r\n"), "If-None-Match: *\r\n"] {
+                    let (head, body) = get("GET", path, format!("{BROWSER}{tag}")).await;
+                    assert!(head.starts_with("HTTP/1.1 401 ") && field(&head, "ETag").is_none() && head.contains("Cache-Control: private, no-store\r\n"), "{path}: {head}");
+                    assert_eq!(body, br#"{"state":"unpaired"}"#);
+                }
+            }
+            // HEAD was never served here
+            assert!(get("HEAD", path, format!("{cookie}If-None-Match: {etag}\r\n")).await.0.starts_with("HTTP/1.1 401 "));
+        }
+        assert!(first < 900_000, "every file once: {first} bytes");
+        assert!(again < 1_000, "every file again: {again} bytes");
+
+        // unpaired, then reloaded: the pairing page, and the app's files are refused though the browser holds their tags
+        let device = reg.list()["devices"].as_array().unwrap().iter().find(|d| d["kind"] == "browser").unwrap()["id"].as_str().unwrap().to_owned();
+        assert_eq!(reg.revoke(&device)["ok"], true);
+        let (head, body) = get("GET", "/", format!("{cookie}{BROWSER}")).await;
+        assert!(head.starts_with("HTTP/1.1 200 ") && head.contains("Cache-Control: private, no-store\r\n") && body == static_asset("/", false).unwrap().plain, "{head}");
+        let tag = static_asset("/assets/app.js", true).unwrap().etag.unwrap();
+        assert!(get("GET", "/assets/app.js", format!("{cookie}If-None-Match: {tag}\r\n")).await.0.starts_with("HTTP/1.1 401 "));
+    }
+
+    #[test]
+    fn a_changed_file_gets_another_tag() {
+        let tags = ["app.js", "style.css", "terminal.js", "editor.js", "mesh-worker.js", "xterm.css", "pair.js", "favicon.svg", "notify.mp3"]
+            .map(|name| static_asset(&format!("/assets/{name}"), true).unwrap());
+        for a in &tags {
+            use sha2::Digest;
+            assert_eq!(a.etag.unwrap(), format!("W/\"{}\"", hex::encode(&sha2::Sha256::digest(a.plain)[..16])), "the tag is the content's hash");
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_upgrade_targets_enforce_exact_allowlist_and_auth() {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{json, Value};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+        let dir = crate::plat::tmp::dir("webingress-ws-targets");
+        std::fs::write(dir.join("token"), "tok").unwrap();
+        std::fs::write(
+            dir.join("events.jsonl"),
+            "{\"$\":\"SettingSet\",\"key\":\"web.enabled\",\"value\":\"1\",\"at\":1700000040}\n",
+        )
+        .unwrap();
+        let cfg = crate::hub::Cfg {
+            home: dir.to_path_buf(),
+            version: "0.16.4".into(),
+            commit: "test".into(),
+            listen: "127.0.0.1:0".into(),
+            os: "linux".into(),
+            arch: "x64".into(),
+        };
+        let hub = crate::hub::Hub::start(cfg, Arc::new(crate::presenter::Canned { reply: json!({}) }))
+            .await
+            .unwrap();
+        let (reg, _routes) = crate::net::start::open(&hub.cfg.home, "127.0.0.1", 0).unwrap();
+        let (req_json, poll_cookie) = reg.browser_request("person@example.com", "Test Browser").unwrap();
+        assert!(reg.browser_decide(req_json["id"].as_str().unwrap(), true));
+        let session_cookie = reg.browser_wait("person@example.com", &poll_cookie).await.unwrap().unwrap();
+        let authority = "web.example.test:8443";
+
+        let raw_status = |target: String, cookie: Option<String>| {
+            let hub = hub.clone();
+            async move {
+                let (mut client, server) = tokio::io::duplex(16 * 1024);
+                let srv = tokio::spawn(async move { serve(hub, server, authority).await });
+                let mut req = format!(
+                    "GET {target} HTTP/1.1\r\nHost: {authority}\r\nOrigin: https://{authority}\r\n\
+                     Tailscale-User-Login: person@example.com\r\nConnection: Upgrade\r\n\
+                     Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                     Sec-WebSocket-Version: 13\r\n"
+                );
+                if let Some(c) = cookie {
+                    req.push_str(&format!("Cookie: __Host-bp_web={c}\r\n"));
+                }
+                req.push_str("\r\n");
+                client.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                client.read_to_end(&mut resp).await.unwrap();
+                let _ = srv.await;
+                let text = String::from_utf8_lossy(&resp);
+                text.lines().next().unwrap_or("").to_owned()
+            }
+        };
+
+        for target in ["/ws?data=1&enc=json", "/ws?data=1&enc=json&z=deflate"] {
+            // Unpaired upgrade must get 401 on both exact URLs.
+            let status = raw_status(target.to_owned(), None).await;
+            assert!(status.starts_with("HTTP/1.1 401 "), "{target} unpaired: got {status}");
+
+            // Paired upgrade must succeed and answer data/1 RPC: as it is, or (`z=deflate`, docs/PHONE-DATA.md Compression) a plain hello naming the codec, then raw DEFLATE.
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let h2 = hub.clone();
+            let srv = tokio::spawn(async move { serve(h2, server_io, authority).await });
+            let mut ws_req = format!("ws://{authority}{target}").into_client_request().unwrap();
+            let headers = ws_req.headers_mut();
+            headers.insert("Origin", format!("https://{authority}").parse().unwrap());
+            headers.insert("Tailscale-User-Login", "person@example.com".parse().unwrap());
+            headers.insert("Cookie", format!("__Host-bp_web={session_cookie}").parse().unwrap());
+            let (mut ws, _) = tokio_tungstenite::client_async(ws_req, client_io).await.unwrap();
+            let hello: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+            assert_eq!(hello["t"], "hello", "{target}: expected hello frame");
+            let deflate = target.ends_with("&z=deflate");
+            assert_eq!(hello["z"].as_str(), deflate.then_some("deflate"), "{target}: the hello names the codec only when it was asked for");
+            ws.send(Message::Text(json!({"id":1,"m":"projects.list","p":{}}).to_string().into())).await.unwrap();
+            let mut z = flate2::Decompress::new(false);
+            let reply: Value = loop {
+                let v: Value = match ws.next().await.unwrap().unwrap() {
+                    Message::Text(t) if !deflate => serde_json::from_str(t.as_str()).unwrap(),
+                    Message::Binary(b) if deflate => {
+                        let mut out = Vec::with_capacity(b.len() * 8 + 1024); let start = z.total_in();
+                        loop { let done = (z.total_in() - start) as usize; if out.capacity() - out.len() < 64 { out.reserve(out.capacity()) }
+                            z.decompress_vec(&b[done..], &mut out, flate2::FlushDecompress::Sync).unwrap(); if (z.total_in() - start) as usize == b.len() && out.len() < out.capacity() { break } }
+                        serde_json::from_slice(&out).unwrap()
+                    }
+                    m => panic!("{target}: a frame of the wrong kind: {m:?}"),
+                };
+                if v["t"] == "reply" { break v }
+            };
+            assert_eq!(reply["t"], "reply", "{target}: expected data/1 reply");
+            assert_eq!(reply["id"], 1);
+            assert_eq!(reply["ok"], true);
+            let _ = ws.close(None).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), srv).await;
+        }
+
+        // Unknown query parameters must still be refused with 404 even when paired.
+        for bad in [
+            "/ws?data=1&enc=json&z=deflate&extra=1",
+            "/ws?data=1&enc=json&z=gzip",
+            "/ws?data=1&enc=cbor",
+        ] {
+            let status = raw_status(bad.to_owned(), Some(session_cookie.clone())).await;
+            assert!(status.starts_with("HTTP/1.1 404 "), "{bad} must be refused, got {status}");
+        }
+    }
+
+    // the file routes on the browser ingress (files/share.rs): a paired browser only, a share's token alone is not enough, nothing stored,
+    // a revoked browser refused on its next request (a conditional or ranged one too), and only project files, never the far copies or extra roots
+    #[tokio::test]
+    async fn file_routes_answer_a_paired_browser_only() {
+        use crate::{hub::{Cfg, Hub}, presenter};
+        let top = crate::plat::tmp::canonical("ingress-files"); let (home, proj) = (top.join("home"), top.join("proj"));
+        std::fs::create_dir_all(proj.join("mfg")).unwrap(); std::fs::create_dir_all(home.join("far-files/L")).unwrap();
+        std::fs::write(home.join("token"), "roottoken").unwrap();
+        std::fs::write(home.join("events.jsonl"), format!("{{\"$\":\"ProjectCreated\",\"id\":\"p1\",\"title\":\"p\",\"root\":{:?},\"at\":1}}\n{{\"$\":\"SettingSet\",\"key\":\"web.enabled\",\"value\":\"1\",\"at\":1}}\n", proj.to_string_lossy())).unwrap();
+        std::fs::write(proj.join("mfg/bom.csv"), b"a,b\n").unwrap(); std::fs::write(proj.join("page.html"), b"<script>x</script>").unwrap();
+        std::fs::write(home.join("far-files/L/x.zip"), b"far").unwrap();
+        let cfg = Cfg { home: home.clone(), version: "0".into(), commit: "c".into(), listen: "127.0.0.1:1".into(), os: "linux".into(), arch: "x64".into() };
+        let hub = Hub::start(cfg, std::sync::Arc::new(presenter::Canned { reply: serde_json::json!({"remoteReady":false,"cmds":[],"session":{}}) })).await.unwrap();
+        let (reg, _routes) = crate::net::start::open(&home, "127.0.0.1", 1).unwrap();
+        let login = "person@example.com";
+        let (req, pair) = reg.browser_request(login, "Browser").unwrap();
+        assert!(reg.browser_decide(req["id"].as_str().unwrap(), true));
+        let cookie = reg.browser_wait(login, &pair).await.unwrap().unwrap();
+        let authority = "web.example.ts.net:8443";
+        let ask = |target: String, extra: String| { let hub = hub.clone(); async move {
+            let (mut a, b) = tokio::io::duplex(1 << 20);
+            let t = tokio::spawn(async move { serve(hub, b, authority).await });
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            a.write_all(format!("GET {target} HTTP/1.1\r\nHost: {authority}\r\nTailscale-User-Login: {login}\r\n{extra}\r\n").as_bytes()).await.unwrap();
+            let mut out = vec![]; a.read_to_end(&mut out).await.unwrap(); let _ = t.await;
+            let i = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(out.len());
+            (String::from_utf8_lossy(&out[..i]).into_owned(), out[(i + 4).min(out.len())..].to_vec()) } };
+        let c = format!("Cookie: __Host-bp_web={cookie}\r\n");
+        let enc = |p: &std::path::Path| p.to_string_lossy().replace('/', "%2F");
+        let bom = format!("/file?path={}", enc(&proj.join("mfg/bom.csv")));
+        assert!(ask(bom.clone(), String::new()).await.0.starts_with("HTTP/1.1 401"), "unpaired");
+        let head = |target: String, extra: String| { let hub = hub.clone(); async move {
+            let (mut a, b) = tokio::io::duplex(1 << 20);
+            let t = tokio::spawn(async move { serve(hub, b, authority).await });
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            // (the ingress asks every method but GET for its one exact Origin)
+            a.write_all(format!("HEAD {target} HTTP/1.1\r\nHost: {authority}\r\nOrigin: https://{authority}\r\nTailscale-User-Login: {login}\r\n{extra}\r\n").as_bytes()).await.unwrap();
+            let mut out = vec![]; a.read_to_end(&mut out).await.unwrap(); let _ = t.await; String::from_utf8_lossy(&out).into_owned() } };
+        let missing = format!("/file?path={}", enc(&proj.join("none.csv")));
+        let (h1, h2) = (head(bom.clone(), String::new()).await, head(missing.clone(), String::new()).await);
+        assert!(h1.contains("sandbox") && h1.contains("Cross-Origin-Resource-Policy: same-origin") && h1.contains("Referrer-Policy: no-referrer") && h1.contains("nosniff"), "the unpaired 401 carries the file routes' guards: {h1}");
+        assert!(h1.starts_with("HTTP/1.1 401") && h1.contains("unpaired") && h1 == h2, "HEAD unpaired: 401 alike for a file that is there and one that is not: {h1}");
+        let h = head(bom.clone(), format!("Cookie: __Host-bp_web={cookie}\r\n")).await;
+        assert!(h.starts_with("HTTP/1.1 200") && h.contains("Content-Length: 4") && h.ends_with("\r\n\r\n"), "HEAD paired: the headers, no body: {h}");
+        let (h, b) = ask(bom.clone(), c.clone()).await;
+        assert!(h.starts_with("HTTP/1.1 200") && b == b"a,b\n", "{h}");
+        for need in ["Cache-Control: private, no-store", "sandbox", "Cross-Origin-Resource-Policy: same-origin", "Referrer-Policy: no-referrer", "nosniff"] { assert!(h.contains(need), "{need}: {h}") }
+        let (h, _) = ask(format!("/file?path={}&inline=1", enc(&proj.join("page.html"))), c.clone()).await;
+        assert!(h.contains("Content-Disposition: attachment") && h.contains("application/octet-stream"), "html is never inline at our origin: {h}");
+        assert!(ask(format!("/file?path={}", enc(&home.join("far-files/L/x.zip"))), c.clone()).await.0.starts_with("HTTP/1.1 403"), "not the far copies for a browser");
+        assert!(ask(format!("/files/get?thread=project-home-p1&path=mfg%2Fbom.csv"), c.clone()).await.0.starts_with("HTTP/1.1 200"));
+        let made = crate::files::share::create(&hub, "t1", &serde_json::json!({"path": proj.join("mfg/bom.csv").to_string_lossy()})).await.unwrap();
+        let link = made["link"].as_str().unwrap().to_string();
+        assert!(ask(link.clone(), String::new()).await.0.starts_with("HTTP/1.1 401"), "a share's token is no credential on the browser ingress");
+        let (h, _) = ask(link.clone(), c.clone()).await; assert!(h.starts_with("HTTP/1.1 200") && h.contains("no-store"), "{h}");
+        std::fs::write(proj.join(".env"), b"K=1").unwrap();
+        assert!(ask("/files/get?thread=project-home-p1&path=.env".into(), c.clone()).await.0.starts_with("HTTP/1.1 403"), "the Files tab's download keeps the secret rule");
+        // a share a native client may open, of a file the browser may not reach: the browser gets the intersection
+        let far = crate::files::share::create(&hub, "t1", &serde_json::json!({"path": home.join("far-files/L/x.zip").to_string_lossy()})).await.unwrap();
+        assert!(ask(far["link"].as_str().unwrap().to_string(), c.clone()).await.0.starts_with("HTTP/1.1 403"), "a share opens to a browser only within the browser's roots");
+        // /blob/<sha256>: unpaired -> 401; paired -> 200 with ETag + immutable private cache + hardened sandbox CSP; If-None-Match -> 304
+        hub.register_http(std::sync::Arc::new(crate::files::blob::BlobHttp));
+        hub.register_http(std::sync::Arc::new(crate::files::webimg::WebImg));
+        let sha = crate::files::blob::register_bytes(&home, proj.join("mfg/bom.csv"), "text/csv", b"a,b\n");
+        let blob_route = format!("/blob/{sha}");
+        let (uh_blob, _) = ask(blob_route.clone(), String::new()).await;
+        assert!(uh_blob.starts_with("HTTP/1.1 401"), "unpaired /blob must be 401: {uh_blob}");
+        for need in ["sandbox", "Referrer-Policy: no-referrer", "X-Content-Type-Options: nosniff", "Cross-Origin-Resource-Policy: same-origin"] {
+            assert!(uh_blob.contains(need), "unpaired /blob missing {need}: {uh_blob}");
+        }
+        assert!(!uh_blob.contains("script-src 'self'"), "unpaired /blob must not carry app CSP: {uh_blob}");
+        let (bh, bb) = ask(blob_route.clone(), c.clone()).await;
+        assert!(bh.starts_with("HTTP/1.1 200") && bb == b"a,b\n", "paired /blob: {bh}");
+        assert!(bh.contains("Cache-Control: private, max-age=31536000, immutable"), "immutable private cache: {bh}");
+        assert!(!bh.contains("Cache-Control: public"), "never public cache: {bh}");
+        assert!(bh.contains("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox"), "sandbox CSP: {bh}");
+        assert!(!bh.contains("script-src 'self'"), "blob must not carry app CSP: {bh}");
+        assert!(bh.contains("Referrer-Policy: no-referrer"), "referrer policy: {bh}");
+        assert!(bh.contains("X-Content-Type-Options: nosniff"), "nosniff: {bh}");
+        assert!(bh.contains("Cross-Origin-Resource-Policy: same-origin"), "corp header: {bh}");
+        let blob_etag = bh.lines().find_map(|l| l.strip_prefix("ETag: ").map(str::trim).map(str::to_string)).expect("ETag on /blob");
+        let (bh304, bb304) = ask(blob_route.clone(), format!("{c}If-None-Match: {blob_etag}\r\n")).await;
+        assert!(bh304.starts_with("HTTP/1.1 304") && bb304.is_empty(), "304 on /blob: {bh304}");
+        assert!(!bh304.to_ascii_lowercase().contains("content-length:"), "304 must omit Content-Length: {bh304}");
+        assert!(bh304.contains("Cache-Control: private, max-age=31536000, immutable"), "304 private immutable: {bh304}");
+        assert!(bh304.contains("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox"), "304 sandbox CSP: {bh304}");
+        assert!(bh304.contains("Referrer-Policy: no-referrer"), "304 referrer policy: {bh304}");
+        assert!(bh304.contains("X-Content-Type-Options: nosniff"), "304 nosniff: {bh304}");
+        let head_blob = head(blob_route.clone(), c.clone()).await;
+        for bad_hdr in [
+            ask("/blob/not-a-hash".into(), c.clone()).await.0,
+            head_blob.clone(),
+        ] {
+            assert!(bad_hdr.starts_with("HTTP/1.1 404"), "bad/HEAD /blob must be 404: {bad_hdr}");
+            assert!(bad_hdr.contains("sandbox") && bad_hdr.contains("Referrer-Policy: no-referrer") && bad_hdr.contains("X-Content-Type-Options: nosniff"), "{bad_hdr}");
+            assert!(!bad_hdr.contains("script-src 'self'"), "404 /blob must not carry app CSP: {bad_hdr}");
+        }
+        assert!(head_blob.ends_with("\r\n\r\n"), "HEAD /blob must be bodyless: {head_blob}");
+        let unauth_files_get = ask("/files/get?thread=project-home-p1&path=mfg%2Fbom.csv".into(), String::new()).await.0;
+        assert!(unauth_files_get.starts_with("HTTP/1.1 401"), "{unauth_files_get}");
+        for need in ["sandbox", "Referrer-Policy: no-referrer", "X-Content-Type-Options: nosniff", "Cross-Origin-Resource-Policy: same-origin"] {
+            assert!(unauth_files_get.contains(need), "unpaired /files/get missing {need}: {unauth_files_get}");
+        }
+        assert!(!unauth_files_get.contains("script-src 'self'"), "unpaired /files/get must not carry app CSP: {unauth_files_get}");
+
+        let svg_bytes = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
+        let svg_path = proj.join("mfg/evil.svg");
+        std::fs::write(&svg_path, svg_bytes).unwrap();
+        // README badges: an img can decode the SVG, direct navigation still downloads it.
+        let (h, b) = ask("/files/get?thread=project-home-p1&path=mfg%2Fevil.svg&inline=1".into(), c.clone()).await;
+        assert!(h.contains("image/svg+xml") && h.contains("Content-Disposition: attachment") && h.contains("sandbox") && b == svg_bytes, "{h}");
+        let remote = "/webimg?url=https%3A%2F%2Flocalhost%2Fbadge.svg";
+        assert!(ask(remote.into(), String::new()).await.0.starts_with("HTTP/1.1 401"));
+        let (h, _) = ask(remote.into(), c.clone()).await;
+        assert!(h.starts_with("HTTP/1.1 400") && h.contains("sandbox"), "the paired browser uses the document image handler's URL checks: {h}");
+        let svg_sha = crate::files::blob::register_bytes(&home, svg_path, "image/svg+xml", svg_bytes);
+        let (svg_h, svg_b) = ask(format!("/blob/{svg_sha}"), c.clone()).await;
+        assert!(svg_h.starts_with("HTTP/1.1 200") && svg_b == svg_bytes, "paired svg /blob: {svg_h}");
+        assert!(svg_h.contains("Cache-Control: private, max-age=31536000, immutable"), "{svg_h}");
+        assert!(svg_h.contains("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox"), "{svg_h}");
+        assert!(!svg_h.contains("script-src 'self'"), "{svg_h}");
+        assert!(svg_h.contains("Referrer-Policy: no-referrer"), "{svg_h}");
+        assert!(svg_h.contains("X-Content-Type-Options: nosniff"), "{svg_h}");
+        assert!(svg_h.contains("Content-Disposition: attachment"), "{svg_h}");
+
+        let tag = ask(bom.clone(), c.clone()).await.0.lines().find_map(|l| l.strip_prefix("ETag: ").map(str::to_string)).unwrap();
+        let device = reg.list()["devices"].as_array().unwrap().iter().find(|d| d["kind"] == "browser").unwrap()["id"].as_str().unwrap().to_string();
+        assert_eq!(reg.revoke(&device)["ok"], true);
+        for extra in [String::new(), format!("If-None-Match: {tag}\r\n"), format!("Range: bytes=1-\r\nIf-Range: {tag}\r\n")] {
+            assert!(ask(bom.clone(), format!("{c}{extra}")).await.0.starts_with("HTTP/1.1 401"), "a revoked browser: {extra:?}");
+        }
+        drop(hub);
+    }
+
+    #[test]
+    fn unix_proxy_requires_each_forwarded_field_once() {
+        let authority = "bp.example.test:8443";
+        let request = Req::new("POST", "/", vec![("Host".into(), "localhost".into()),
+            ("X-Forwarded-Host".into(), authority.into()), ("X-Forwarded-Proto".into(), "https".into())]);
+        for i in 0..3 {
+            let mut duplicate = request.clone();
+            duplicate.headers.push(request.headers[i].clone());
+            assert!(!normalize_unix_authority(&mut duplicate, authority));
+            let mut wrong = request.clone();
+            wrong.headers[i].1 = "other".into();
+            assert!(!normalize_unix_authority(&mut wrong, authority));
+        }
+        let mut req = request;
+        assert!(normalize_unix_authority(&mut req, authority));
+        let ingress = BrowserIngress { authority, verified_login: "person@example.com" };
+        assert!(!ingress.accepts(&req, false));
+        req.headers.push(("Origin".into(), format!("https://{authority}")));
+        assert!(ingress.accepts(&req, false));
+    }
+
+    #[test]
+    fn csrf_sensitive_operations_require_one_exact_https_origin() {
+        let ingress = BrowserIngress { authority: "web.example.test:8443", verified_login: "person@example.com" };
+        for (method, upgrade) in [("POST", false), ("GET", true)] {
+            let mut request = Req::new(method, "/", vec![("Host".into(), ingress.authority.into())]);
+            assert!(!ingress.accepts(&request, upgrade));
+            for origin in ["http://web.example.test:8443", "https://web.example.test", "null"] {
+                request.headers.truncate(1);
+                request.headers.push(("Origin".into(), origin.into()));
+                assert!(!ingress.accepts(&request, upgrade));
+            }
+            request.headers.truncate(1);
+            request.headers.push(("Origin".into(), "https://web.example.test:8443".into()));
+            assert!(ingress.accepts(&request, upgrade));
+            request.headers.push(request.headers[1].clone());
+            assert!(!ingress.accepts(&request, upgrade));
+        }
+    }
+
+    #[test]
+    fn loopback_proxy_normalizes_authority_and_rejects_mismatch() {
+        let authority = "bp.example.ts.net:8443";
+        for host in ["127.0.0.1:49231", "localhost:49231", authority] {
+            let mut req = Req::new(
+                "GET",
+                "/",
+                vec![
+                    ("Host".into(), host.into()),
+                    ("X-Forwarded-Host".into(), authority.into()),
+                    ("X-Forwarded-Proto".into(), "https".into()),
+                ],
+            );
+            assert!(normalize_proxy_authority(&mut req, authority, ProxyMode::Loopback(49231)), "{host}");
+            assert_eq!(single_header(&req, "host"), Some(authority));
+        }
+        for bad_host in ["127.0.0.1:9999", "evil.example.com", "localhost"] {
+            let mut req = Req::new(
+                "GET",
+                "/",
+                vec![
+                    ("Host".into(), bad_host.into()),
+                    ("X-Forwarded-Host".into(), authority.into()),
+                    ("X-Forwarded-Proto".into(), "https".into()),
+                ],
+            );
+            assert!(!normalize_proxy_authority(&mut req, authority, ProxyMode::Loopback(49231)), "{bad_host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_proxy_verifies_setup_probe_and_enforces_pairing_and_funnel_rejection() {
+        use serde_json::json;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = crate::plat::tmp::dir("webingress-loopback");
+        std::fs::write(dir.join("token"), "tok").unwrap();
+        std::fs::write(
+            dir.join("events.jsonl"),
+            "{\"$\":\"SettingSet\",\"key\":\"web.enabled\",\"value\":\"1\",\"at\":1700000040}\n",
+        )
+        .unwrap();
+        let cfg = crate::hub::Cfg {
+            home: dir.to_path_buf(),
+            version: "0.16.4".into(),
+            commit: "test".into(),
+            listen: "127.0.0.1:0".into(),
+            os: "windows".into(),
+            arch: "x64".into(),
+        };
+        let hub = crate::hub::Hub::start(cfg, Arc::new(crate::presenter::Canned { reply: json!({}) }))
+            .await
+            .unwrap();
+        let (reg, _routes) = crate::net::start::open(&hub.cfg.home, "127.0.0.1", 0).unwrap();
+        let authority = "bp.example.ts.net:8443";
+        let backend_port = 49231u16;
+
+        let send_loopback = |raw_req: String| {
+            let hub = hub.clone();
+            async move {
+                let (mut client, server) = tokio::io::duplex(16 * 1024);
+                let srv = tokio::spawn(async move { serve_loopback(hub, server, authority, backend_port).await });
+                client.write_all(raw_req.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                client.read_to_end(&mut resp).await.unwrap();
+                let _ = srv.await;
+                String::from_utf8_lossy(&resp).into_owned()
+            }
+        };
+
+        // Direct mode must not answer setup probe
+        let probe = super::super::webprobe::Probe::start(&hub.cfg.home, authority);
+        let nonce = probe.header().trim_start_matches("X-Backplane-Setup: ").trim().to_owned();
+        let (mut client, server) = tokio::io::duplex(8 * 1024);
+        let h2 = hub.clone();
+        let srv = tokio::spawn(async move { serve(h2, server, authority).await });
+        client
+            .write_all(
+                format!(
+                    "GET /auth/web/setup HTTP/1.1\r\nHost: {authority}\r\nX-Backplane-Setup: {nonce}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut direct_resp = Vec::new();
+        client.read_to_end(&mut direct_resp).await.unwrap();
+        let _ = srv.await;
+        assert!(String::from_utf8_lossy(&direct_resp).starts_with("HTTP/1.1 404 "));
+        assert!(!probe.consumed());
+
+        // Funnel header on setup probe must be rejected and must not consume nonce
+        let funnel_resp = send_loopback(format!(
+            "GET /auth/web/setup HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
+             X-Forwarded-Host: {authority}\r\nX-Forwarded-Proto: https\r\n\
+             Tailscale-Funnel-Request: true\r\nX-Backplane-Setup: {nonce}\r\n\r\n"
+        ))
+        .await;
+        assert!(funnel_resp.starts_with("HTTP/1.1 404 "), "{funnel_resp}");
+        assert!(!probe.consumed());
+
+        // Valid loopback setup probe passes once, then fails on replay
+        let ok_resp = send_loopback(format!(
+            "GET /auth/web/setup HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
+             X-Forwarded-Host: {authority}\r\nX-Forwarded-Proto: https\r\n\
+             X-Backplane-Setup: {nonce}\r\n\r\n"
+        ))
+        .await;
+        assert!(ok_resp.starts_with("HTTP/1.1 204 "), "{ok_resp}");
+        assert!(probe.consumed());
+        let replay_resp = send_loopback(format!(
+            "GET /auth/web/setup HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
+             X-Forwarded-Host: {authority}\r\nX-Forwarded-Proto: https\r\n\
+             X-Backplane-Setup: {nonce}\r\n\r\n"
+        ))
+        .await;
+        assert!(replay_resp.starts_with("HTTP/1.1 404 "), "{replay_resp}");
+
+        // Funnel header on regular route is rejected with 401
+        let regular_funnel = send_loopback(format!(
+            "GET /auth/web/info HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
+             X-Forwarded-Host: {authority}\r\nX-Forwarded-Proto: https\r\n\
+             Tailscale-User-Login: person@example.com\r\nTailscale-Funnel-Request: 1\r\n\r\n"
+        ))
+        .await;
+        assert!(regular_funnel.starts_with("HTTP/1.1 401 "), "{regular_funnel}");
+
+        // Unpaired /assets/app.js is 401; paired succeeds
+        let unpaired = send_loopback(format!(
+            "GET /assets/app.js HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
+             X-Forwarded-Host: {authority}\r\nX-Forwarded-Proto: https\r\n\
+             Tailscale-User-Login: person@example.com\r\n\r\n"
+        ))
+        .await;
+        assert!(unpaired.starts_with("HTTP/1.1 401 "), "{unpaired}");
+
+        let (req_json, poll_cookie) = reg.browser_request("person@example.com", "Win Browser").unwrap();
+        assert!(reg.browser_decide(req_json["id"].as_str().unwrap(), true));
+        let session_cookie = reg.browser_wait("person@example.com", &poll_cookie).await.unwrap().unwrap();
+        let paired = send_loopback(format!(
+            "GET /assets/app.js HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
+             X-Forwarded-Host: {authority}\r\nX-Forwarded-Proto: https\r\n\
+             Tailscale-User-Login: person@example.com\r\nCookie: __Host-bp_web={session_cookie}\r\n\r\n"
+        ))
+        .await;
+        assert!(paired.starts_with("HTTP/1.1 200 "), "{paired}");
+
+        // SolidCraft Web routes: unpaired is 401, paired when absent is 404, paired when present is 200, CSP allows frame-src 'self'
+        assert!(SECURITY_HEADERS.contains("frame-src 'self'"));
+        let sc_unpaired = send_loopback(format!(
+            "GET /solidcraft-web/ HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
+             X-Forwarded-Host: {authority}\r\nX-Forwarded-Proto: https\r\n\
+             Tailscale-User-Login: person@example.com\r\n\r\n"
+        ))
+        .await;
+        assert!(sc_unpaired.starts_with("HTTP/1.1 401 "), "{sc_unpaired}");
+        let sc_absent = send_loopback(format!(
+            "GET /solidcraft-web/ HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
+             X-Forwarded-Host: {authority}\r\nX-Forwarded-Proto: https\r\n\
+             Tailscale-User-Login: person@example.com\r\nCookie: __Host-bp_web={session_cookie}\r\n\r\n"
+        ))
+        .await;
+        assert!(sc_absent.starts_with("HTTP/1.1 404 "), "{sc_absent}");
+        let sc_dir = crate::solidcraft::web::web_parent(&hub.cfg.home).join(crate::solidcraft::web::WEB_PIN.version);
+        std::fs::create_dir_all(&sc_dir).unwrap();
+        std::fs::write(sc_dir.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(sc_dir.join("solidcraft-web-test.js"), "export default async function(){}").unwrap();
+        std::fs::write(sc_dir.join("solidcraft-web-test_bg.wasm"), b"\x00asm\x01\x00\x00\x00").unwrap();
+        let sc_present = send_loopback(format!(
+            "GET /solidcraft-web/ HTTP/1.1\r\nHost: 127.0.0.1:{backend_port}\r\n\
+             X-Forwarded-Host: {authority}\r\nX-Forwarded-Proto: https\r\n\
+             Tailscale-User-Login: person@example.com\r\nCookie: __Host-bp_web={session_cookie}\r\n\r\n"
+        ))
+        .await;
+        assert!(sc_present.starts_with("HTTP/1.1 200 "), "{sc_present}");
+    }
+
+    #[tokio::test]
+    async fn solidcraft_web_routes_enforce_auth_csp_gzip_worker_and_save() {
+        use serde_json::json;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let top = crate::plat::tmp::canonical("webingress-sc-web");
+        let (home, proj) = (top.join("home"), top.join("proj"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(proj.join("mech")).unwrap();
+        std::fs::write(proj.join("mech/part.sc"), b"initial-sc-data").unwrap();
+        std::fs::write(home.join("token"), "tok").unwrap();
+        std::fs::write(
+            home.join("events.jsonl"),
+            format!(
+                "{{\"$\":\"ProjectCreated\",\"id\":\"p1\",\"title\":\"P\",\"root\":{:?},\"at\":1}}\n\
+                 {{\"$\":\"ThreadCreated\",\"id\":\"t1\",\"project\":\"p1\",\"title\":\"T\",\"env\":\"local\",\"branch\":\"\",\"worktree\":\"\",\"provider\":\"claude\",\"model\":\"\",\"at\":2}}\n\
+                 {{\"$\":\"SettingSet\",\"key\":\"web.enabled\",\"value\":\"1\",\"at\":3}}\n",
+                proj.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let cfg = crate::hub::Cfg {
+            home: home.clone(),
+            version: "0.16.4".into(),
+            commit: "test".into(),
+            listen: "127.0.0.1:0".into(),
+            os: "linux".into(),
+            arch: "x64".into(),
+        };
+        let hub = crate::hub::Hub::start(cfg, Arc::new(crate::presenter::Canned { reply: json!({}) }))
+            .await
+            .unwrap();
+        let (reg, _routes) = crate::net::start::open(&hub.cfg.home, "127.0.0.1", 0).unwrap();
+        let (req_json, poll_cookie) = reg.browser_request("person@example.com", "Test Browser").unwrap();
+        assert!(reg.browser_decide(req_json["id"].as_str().unwrap(), true));
+        let session_cookie = reg.browser_wait("person@example.com", &poll_cookie).await.unwrap().unwrap();
+        let authority = "desktop.example.test:8444";
+
+        let worker_hash = "c0683560cb48ff374ffb63ed8fd299e9f564acf5659db19c2c5edc9469457cc0";
+        let sc_dir = crate::solidcraft::web::web_parent(&hub.cfg.home).join(crate::solidcraft::web::WEB_PIN.version);
+        let worker_dir = sc_dir.join("workers").join(worker_hash);
+        std::fs::create_dir_all(&worker_dir).unwrap();
+        std::fs::write(sc_dir.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(sc_dir.join("solidcraft-web-test.js"), "export default async function(){}").unwrap();
+        std::fs::write(sc_dir.join("solidcraft-web-test_bg.wasm"), b"\x00asm\x01\x00\x00\x00").unwrap();
+        std::fs::write(worker_dir.join("solidcraft-compute-worker_loader.js"), "import init from './solidcraft-compute-worker.js';await init();").unwrap();
+        std::fs::write(worker_dir.join("solidcraft-compute-worker.js"), "export default async function(){}").unwrap();
+        std::fs::write(worker_dir.join("solidcraft-compute-worker_bg.wasm"), b"\x00asm\x01\x00\x00\x00").unwrap();
+
+        let send_bytes = |raw: Vec<u8>| {
+            let hub = hub.clone();
+            async move {
+                let (mut client, server) = tokio::io::duplex(64 * 1024);
+                let srv = tokio::spawn(async move { serve(hub, server, authority).await });
+                client.write_all(&raw).await.unwrap();
+                let mut resp = Vec::new();
+                client.read_to_end(&mut resp).await.unwrap();
+                let _ = srv.await;
+                resp
+            }
+        };
+        let split_resp = |resp: Vec<u8>| -> (String, Vec<u8>) {
+            let idx = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(resp.len());
+            (
+                String::from_utf8_lossy(&resp[..idx]).into_owned(),
+                resp[(idx + 4).min(resp.len())..].to_vec(),
+            )
+        };
+
+        // 1. Unpaired requests are 401
+        for raw in [
+            format!("GET /solidcraft-web/ HTTP/1.1\r\nHost: {authority}\r\nTailscale-User-Login: person@example.com\r\n\r\n"),
+            format!("GET /solidcraft-web/bp-boot.js HTTP/1.1\r\nHost: {authority}\r\nTailscale-User-Login: person@example.com\r\n\r\n"),
+            format!("POST /solidcraft-web/save?thread=t1&path=mech%2Fpart.sc HTTP/1.1\r\nHost: {authority}\r\nOrigin: https://{authority}\r\nTailscale-User-Login: person@example.com\r\nContent-Length: 3\r\n\r\nabc"),
+        ] {
+            let (head, _) = split_resp(send_bytes(raw.into_bytes()).await);
+            assert!(head.starts_with("HTTP/1.1 401 "), "{head}");
+        }
+
+        // 2. Paired GET /solidcraft-web/ serves self-hosted shell with CSP, worker meta, and bp-boot.js
+        let (idx_head, idx_body) = split_resp(
+            send_bytes(
+                format!(
+                    "GET /solidcraft-web/?thread=t1&path=mech%2Fpart.sc HTTP/1.1\r\nHost: {authority}\r\n\
+                     Tailscale-User-Login: person@example.com\r\nCookie: __Host-bp_web={session_cookie}\r\n\r\n"
+                )
+                .into_bytes(),
+            )
+            .await,
+        );
+        assert!(idx_head.starts_with("HTTP/1.1 200 "), "{idx_head}");
+        for expected in [
+            "'wasm-unsafe-eval'",
+            "worker-src 'self' blob:",
+            "connect-src 'self' blob: data:",
+            "frame-ancestors 'self'",
+        ] {
+            assert!(idx_head.contains(expected), "missing CSP token {expected}: {idx_head}");
+        }
+        let idx_str = String::from_utf8_lossy(&idx_body);
+        assert!(idx_str.contains("./bp-boot.js"), "{idx_str}");
+        assert!(
+            idx_str.contains(&format!("<meta name=\"solidcraft-compute-worker\" content=\"./workers/{worker_hash}/solidcraft-compute-worker_loader.js\">")),
+            "{idx_str}"
+        );
+
+        // 3. Paired GET /solidcraft-web/bp-boot.js returns JS MIME
+        let (boot_head, boot_body) = split_resp(
+            send_bytes(
+                format!(
+                    "GET /solidcraft-web/bp-boot.js HTTP/1.1\r\nHost: {authority}\r\n\
+                     Tailscale-User-Login: person@example.com\r\nCookie: __Host-bp_web={session_cookie}\r\n\r\n"
+                )
+                .into_bytes(),
+            )
+            .await,
+        );
+        assert!(boot_head.starts_with("HTTP/1.1 200 ") && boot_head.contains("application/javascript"), "{boot_head}");
+        assert!(String::from_utf8_lossy(&boot_body).contains("solidcraft-web-test_bg.wasm"));
+
+        // 4. Paired GET .wasm with Accept-Encoding: gzip returns valid gzipped WASM + X-Uncompressed-Length
+        let (wasm_head, wasm_body) = split_resp(
+            send_bytes(
+                format!(
+                    "GET /solidcraft-web/solidcraft-web-test_bg.wasm HTTP/1.1\r\nHost: {authority}\r\n\
+                     Accept-Encoding: gzip, br\r\nTailscale-User-Login: person@example.com\r\n\
+                     Cookie: __Host-bp_web={session_cookie}\r\n\r\n"
+                )
+                .into_bytes(),
+            )
+            .await,
+        );
+        assert!(wasm_head.starts_with("HTTP/1.1 200 "), "{wasm_head}");
+        assert!(wasm_head.contains("Content-Type: application/wasm"), "{wasm_head}");
+        assert!(wasm_head.contains("Content-Encoding: gzip\r\n"), "{wasm_head}");
+        assert!(wasm_head.contains("X-Uncompressed-Length: 8\r\n"), "{wasm_head}");
+        let mut dec = flate2::read::GzDecoder::new(&wasm_body[..]);
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(&mut dec, &mut plain).unwrap();
+        assert_eq!(plain, b"\x00asm\x01\x00\x00\x00");
+
+        // 5. Paired GET worker loader returns 200 JS
+        let (wk_head, _) = split_resp(
+            send_bytes(
+                format!(
+                    "GET /solidcraft-web/workers/{worker_hash}/solidcraft-compute-worker_loader.js HTTP/1.1\r\nHost: {authority}\r\n\
+                     Tailscale-User-Login: person@example.com\r\nCookie: __Host-bp_web={session_cookie}\r\n\r\n"
+                )
+                .into_bytes(),
+            )
+            .await,
+        );
+        assert!(wk_head.starts_with("HTTP/1.1 200 ") && wk_head.contains("application/javascript"), "{wk_head}");
+
+        // 6. Paired GET /files/get loads mech/part.sc
+        let (get_head, get_body) = split_resp(
+            send_bytes(
+                format!(
+                    "GET /files/get?thread=t1&path=mech%2Fpart.sc HTTP/1.1\r\nHost: {authority}\r\n\
+                     Tailscale-User-Login: person@example.com\r\nCookie: __Host-bp_web={session_cookie}\r\n\r\n"
+                )
+                .into_bytes(),
+            )
+            .await,
+        );
+        assert!(get_head.starts_with("HTTP/1.1 200 "), "{get_head}");
+        assert_eq!(get_body, b"initial-sc-data");
+
+        // 7. POST /solidcraft-web/save CSRF Origin enforcement, valid save, and traversal/ext rejection
+        let (no_origin_head, _) = split_resp(
+            send_bytes(
+                format!(
+                    "POST /solidcraft-web/save?thread=t1&path=mech%2Fpart.sc HTTP/1.1\r\nHost: {authority}\r\n\
+                     Tailscale-User-Login: person@example.com\r\nCookie: __Host-bp_web={session_cookie}\r\nContent-Length: 3\r\n\r\nbad"
+                )
+                .into_bytes(),
+            )
+            .await,
+        );
+        assert!(no_origin_head.starts_with("HTTP/1.1 401 "), "{no_origin_head}");
+
+        let (save_head, save_body) = split_resp(
+            send_bytes(
+                format!(
+                    "POST /solidcraft-web/save?thread=t1&path=mech%2Fpart.sc HTTP/1.1\r\nHost: {authority}\r\n\
+                     Origin: https://{authority}\r\nTailscale-User-Login: person@example.com\r\n\
+                     Cookie: __Host-bp_web={session_cookie}\r\nContent-Length: 14\r\n\r\nupdated-sc-bin"
+                )
+                .into_bytes(),
+            )
+            .await,
+        );
+        assert!(save_head.starts_with("HTTP/1.1 200 "), "{save_head}");
+        let save_json: serde_json::Value = serde_json::from_slice(&save_body).unwrap();
+        assert_eq!(save_json["ok"], true);
+        assert_eq!(std::fs::read(proj.join("mech/part.sc")).unwrap(), b"updated-sc-bin");
+
+        for bad_path in ["..%2Fescape.sc", "run.sh"] {
+            let (bad_head, _) = split_resp(
+                send_bytes(
+                    format!(
+                        "POST /solidcraft-web/save?thread=t1&path={bad_path} HTTP/1.1\r\nHost: {authority}\r\n\
+                         Origin: https://{authority}\r\nTailscale-User-Login: person@example.com\r\n\
+                         Cookie: __Host-bp_web={session_cookie}\r\nContent-Length: 3\r\n\r\nbad"
+                    )
+                    .into_bytes(),
+                )
+                .await,
+            );
+            assert!(bad_head.starts_with("HTTP/1.1 400 "), "{bad_path}: {bad_head}");
+        }
+
+        // 8. Browser revoked while save body is in flight must be rejected with 401 and must not overwrite file
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let h_rev = hub.clone();
+        let srv = tokio::spawn(async move { serve(h_rev, server, authority).await });
+        client
+            .write_all(
+                format!(
+                    "POST /solidcraft-web/save?thread=t1&path=mech%2Fpart.sc HTTP/1.1\r\nHost: {authority}\r\n\
+                     Origin: https://{authority}\r\nTailscale-User-Login: person@example.com\r\n\
+                     Cookie: __Host-bp_web={session_cookie}\r\nContent-Length: 10\r\n\r\nhello"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // Give serve_request a moment to parse headers and enter read_exact_body, then revoke before sending remaining bytes
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let device_id = reg.list()["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["kind"] == "browser")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(reg.revoke(&device_id)["ok"], true);
+        client.write_all(b"world").await.unwrap();
+        let mut rev_resp = Vec::new();
+        client.read_to_end(&mut rev_resp).await.unwrap();
+        let _ = srv.await;
+        let (rev_head, _) = split_resp(rev_resp);
+        assert!(rev_head.starts_with("HTTP/1.1 401 "), "revoked mid-upload must be 401: {rev_head}");
+        assert_eq!(
+            std::fs::read(proj.join("mech/part.sc")).unwrap(),
+            b"updated-sc-bin",
+            "revoked mid-upload must not overwrite file"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_exact_body_rejects_lying_content_length_without_full_allocation() {
+        use std::time::Duration;
+        // Empty stream claiming 24 MiB must fail cleanly on EOF without allocating 24 MiB.
+        let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+        let err = read_exact_body(&mut empty, Vec::new(), 24 << 20, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err}");
+
+        // Pre-buffered exact body returns immediately without reading.
+        let mut empty2 = std::io::Cursor::new(Vec::<u8>::new());
+        let got = read_exact_body(&mut empty2, b"hello".to_vec(), 5, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(got, b"hello");
+
+        // Split buffered + stream body succeeds and stops at exact length.
+        let mut rest = std::io::Cursor::new(b"world-extra".to_vec());
+        let got = read_exact_body(&mut rest, b"hello-".to_vec(), 11, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(got, b"hello-world");
+    }
+
+}
+
+const SECURITY_HEADERS: &str = concat!(
+    "Cache-Control: private, no-store\r\n",
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; ",
+    "img-src 'self' blob: data:; media-src 'self'; font-src 'self'; worker-src 'self'; connect-src 'self'; ",
+    "frame-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n",
+    "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n",
+);
+
+fn json_response(status: &str, body: serde_json::Value, extra: &str) -> Vec<u8> {
+    crate::wire::response_for(status, "application/json", &format!("{SECURITY_HEADERS}{extra}"), body.to_string().as_bytes())
+}
+
+fn is_blob_path(route: &str) -> bool {
+    route == "/blob" || route.starts_with("/blob/")
+}
+
+fn is_media_route(route: &str) -> bool {
+    is_blob_path(route) || is_protected_asset(route)
+}
+
+fn asset_json_response(status: &str, body: serde_json::Value) -> Vec<u8> {
+    crate::wire::response_for(
+        status,
+        "application/json",
+        &format!(
+            "Cache-Control: private, no-store\r\n{}Cross-Origin-Resource-Policy: same-origin\r\n",
+            crate::files::serve::MEDIA_SECURITY_HEADERS
+        ),
+        body.to_string().as_bytes(),
+    )
+}
+
+fn cookie_header(name: &str, value: &str, seconds: u32) -> String {
+    format!("Set-Cookie: {name}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={seconds}\r\n")
+}
+
+fn poll_cookie(req: &Req) -> Option<&str> {
+    let mut cookies = single_header(req, "cookie")?.split(';')
+        .filter_map(|field| field.trim().strip_prefix("__Host-bp_web_pair="));
+    let cookie = cookies.next()?;
+    cookies.next().is_none().then_some(cookie)
+}
+
+async fn pair_response(hub: &crate::hub::Hub, req: &Req, login: &str) -> Vec<u8> {
+    use serde_json::json;
+    let Some(registry) = crate::net::start::registry(&hub.cfg.home) else {
+        return json_response("503 Service Unavailable", json!({"state":"unavailable"}), "");
+    };
+    let error = match req.route() {
+        "/auth/web/request" => {
+            let input = serde_json::from_slice::<serde_json::Value>(&req.body).ok();
+            let Some(name) = input.as_ref().and_then(|v| v["name"].as_str()) else {
+                return json_response("400 Bad Request", json!({"state":"invalid_request"}), "");
+            };
+            match registry.browser_request(login, name) {
+                Ok((request, cookie)) => return json_response("200 OK", request, &cookie_header("__Host-bp_web_pair", &cookie, 120)),
+                Err(error) => error,
+            }
+        }
+        "/auth/web/poll" => {
+            match registry.browser_wait(login, poll_cookie(req).unwrap_or("")).await {
+                Ok(Some(cookie)) => {
+                    if hub.setting("web.enabled").await.as_deref() != Some("1") {
+                        return json_response("404 Not Found", json!({"state":"disabled"}), "");
+                    }
+                    let headers = cookie_header("__Host-bp_web", &cookie, 90 * 86400)
+                        + &cookie_header("__Host-bp_web_pair", "", 0);
+                    return json_response("200 OK", json!({"state":"approved"}), &headers);
+                }
+                Ok(None) => return json_response("202 Accepted", json!({"state":"pending"}), ""),
+                Err(error) => error,
+            }
+        }
+        "/auth/web/logout" => {
+            let Some(device) = crate::auth::browser_device(&registry, req, login) else {
+                return json_response("401 Unauthorized", json!({"state":"unpaired"}), "");
+            };
+            let result = registry.revoke(&device);
+            if result["ok"] == true {
+                let clients = result["clients"].as_array().into_iter().flatten().filter_map(|id| id.as_u64()).collect::<Vec<_>>();
+                hub.close_clients(&clients);
+                return json_response("200 OK", json!({"state":"revoked"}), &cookie_header("__Host-bp_web", "", 0));
+            }
+            "storage_unavailable"
+        }
+        _ => return json_response("404 Not Found", json!({}), ""),
+    };
+    let status = match error {
+        "rate_limited" => "429 Too Many Requests",
+        "denied" | "expired" | "unknown_request" | "unverified_peer" => "401 Unauthorized",
+        _ => "503 Service Unavailable",
+    };
+    let headers = if req.route() == "/auth/web/poll" && matches!(error, "expired" | "denied" | "unknown_request") {
+        cookie_header("__Host-bp_web_pair", "", 0)
+    } else {
+        String::new()
+    };
+    json_response(status, json!({"state":error}), &headers)
+}
+
+/// A request on a listener with no proxy in front, for the tests.
+#[cfg(test)]
+pub(crate) async fn serve<S>(hub: std::sync::Arc<crate::hub::Hub>, stream: S, authority: &str)
+    -> anyhow::Result<()>
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
+    serve_request(hub, stream, authority, ProxyMode::Direct).await
+}
+
+/// Called only after the transport authenticates the Unix peer.
+#[cfg(unix)]
+pub(crate) async fn serve_unix(hub: std::sync::Arc<crate::hub::Hub>, stream: tokio::net::UnixStream, authority: &str) -> anyhow::Result<()> {
+    serve_request(hub, stream, authority, ProxyMode::Unix).await
+}
+
+/// Called only after the transport verifies the loopback proxy peer.
+pub(crate) async fn serve_loopback<S>(
+    hub: std::sync::Arc<crate::hub::Hub>,
+    stream: S,
+    authority: &str,
+    backend_port: u16,
+) -> anyhow::Result<()>
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
+    serve_request(hub, stream, authority, ProxyMode::Loopback(backend_port)).await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProxyMode {
+    Direct,
+    Unix,
+    Loopback(u16),
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack.len() >= prefix.len()
+        && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn is_svg_content_type(ctype: &str) -> bool {
+    ctype
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("image/svg+xml"))
+}
+
+fn is_loopback_host(host: &str, port: u16) -> bool {
+    let Some(rest) = host.strip_prefix("127.0.0.1:").or_else(|| host.strip_prefix("localhost:")) else {
+        return false;
+    };
+    !rest.is_empty()
+        && (rest.len() == 1 || !rest.starts_with('0'))
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && rest.parse::<u16>().ok() == Some(port)
+}
+
+async fn read_exact_body<R>(
+    reader: &mut R,
+    mut body: Vec<u8>,
+    len: usize,
+    timeout: std::time::Duration,
+) -> anyhow::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    if body.len() > len {
+        anyhow::bail!("request body exceeds content-length");
+    }
+    let remaining = len - body.len();
+    if remaining == 0 {
+        return Ok(body);
+    }
+    body.reserve(remaining.min(64 * 1024));
+    let mut limited = reader.take(remaining as u64);
+    tokio::time::timeout(timeout, limited.read_to_end(&mut body)).await??;
+    if body.len() != len {
+        anyhow::bail!("truncated request body");
+    }
+    Ok(body)
+}
+
+fn normalize_proxy_authority(req: &mut Req, authority: &str, mode: ProxyMode) -> bool {
+    let host_ok = match mode {
+        ProxyMode::Direct => return true,
+        ProxyMode::Unix => single_header(req, "host") == Some("localhost"),
+        ProxyMode::Loopback(port) => single_header(req, "host")
+            .is_some_and(|h| h == authority || is_loopback_host(h, port)),
+    };
+    if !host_ok
+        || single_header(req, "x-forwarded-host") != Some(authority)
+        || single_header(req, "x-forwarded-proto") != Some("https")
+    {
+        return false;
+    }
+    for (name, value) in &mut req.headers {
+        if name.eq_ignore_ascii_case("host") { *value = authority.to_owned(); }
+    }
+    true
+}
+
+#[cfg(test)]
+fn normalize_unix_authority(req: &mut Req, authority: &str) -> bool {
+    normalize_proxy_authority(req, authority, ProxyMode::Unix)
+}
+
+async fn serve_request<S>(hub: std::sync::Arc<crate::hub::Hub>, stream: S, authority: &str, mode: ProxyMode)
+    -> anyhow::Result<()>
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use serde_json::json;
+    use std::time::Duration;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut bytes = Vec::with_capacity(2048);
+    let parsed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut chunk = [0u8; 2048];
+        while bytes.len() < 16384 {
+            let n = reader.read(&mut chunk).await?;
+            if n == 0 { break }
+            bytes.extend_from_slice(&chunk[..n]);
+            let mut headers = [httparse::EMPTY_HEADER; 64];
+            let mut http = httparse::Request::new(&mut headers);
+            if let httparse::Status::Complete(end) = http.parse(&bytes)? {
+                let headers = http.headers.iter().map(|h| Ok((h.name.to_owned(), std::str::from_utf8(h.value)?.to_owned())))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                return Ok((end, Req::new(http.method.unwrap_or(""), http.path.unwrap_or(""), headers)));
+            }
+        }
+        anyhow::bail!("invalid browser request")
+    }).await??;
+    let (end, mut req) = parsed;
+    let login = single_header(&req, "tailscale-user-login").unwrap_or("").to_owned();
+    let ingress = BrowserIngress { authority, verified_login: &login };
+    let upgrade = req.route() == "/ws";
+    let media_route = is_media_route(req.route());
+    let is_head = req.method == "HEAD";
+    let route_json = |status: &str, body: serde_json::Value| {
+        if media_route {
+            if is_head {
+                crate::wire::response_for(
+                    status,
+                    "application/json",
+                    &format!(
+                        "Cache-Control: private, no-store\r\n{}Cross-Origin-Resource-Policy: same-origin\r\n",
+                        crate::files::serve::MEDIA_SECURITY_HEADERS
+                    ),
+                    &[],
+                )
+            } else {
+                asset_json_response(status, body)
+            }
+        } else {
+            json_response(status, body, "")
+        }
+    };
+    let reply = if hub.setting("web.enabled").await.as_deref() != Some("1") {
+        route_json("404 Not Found", json!({}))
+    } else if req.route() == "/auth/web/setup" {
+        let ok = mode != ProxyMode::Direct
+            && req.method == "GET"
+            && req.target == "/auth/web/setup"
+            && normalize_proxy_authority(&mut req, authority, mode)
+            && !req.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("tailscale-funnel-request"))
+            && single_header(&req, "x-backplane-setup").is_some_and(|n|
+                super::webprobe::consume(&hub.cfg.home, authority, n));
+        crate::wire::response_for(if ok { "204 No Content" } else { "404 Not Found" }, "text/plain", SECURITY_HEADERS, &[])
+    } else if req.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("tailscale-funnel-request"))
+        || !normalize_proxy_authority(&mut req, authority, mode)
+        || !ingress.accepts(&req, upgrade)
+        || login == "tagged-devices" {
+        route_json("401 Unauthorized", json!({"state":"unauthorized"}))
+    } else if req.target.split_once('?').is_some_and(|(_, query)| query.split('&').any(|field| {
+        let key = field.split('=').next().unwrap_or("");
+        crate::files::fm::from_uri(key).eq_ignore_ascii_case("token")
+    })) {
+        route_json("400 Bad Request", json!({"state":"invalid_request"}))
+    } else if req.method == "GET" && req.target == "/auth/web/info" {
+        json_response("200 OK", json!({"address":format!("https://{authority}")}), "")
+    } else if upgrade && req.method == "GET" && is_browser_ws_target(&req.target) {
+        let registry = crate::net::start::registry(&hub.cfg.home);
+        if let Some(device_id) = registry.and_then(|r| crate::auth::browser_device(&r, &req, &login)) {
+            let stream = tokio::io::join(std::io::Cursor::new(bytes).chain(reader), writer);
+            // `z=deflate`: its frames compressed (docs/PHONE-DATA.md, Compression; the browser inflates with DecompressionStream("deflate-raw"))
+            let z = if req.target.ends_with("&z=deflate") { Some("deflate") } else { None };
+            return crate::data::socket_with_z(hub, stream, true, crate::data::Principal::Browser { device_id }, authority.into(), z).await;
+        }
+        json_response("401 Unauthorized", json!({"state":"unpaired"}), "")
+    } else if matches!(req.method.as_str(), "GET" | "HEAD") && (req.route() == "/file" || req.route() == "/files/get" || req.route().starts_with("/s/")) {
+        // a project's file, and a share: to a paired browser only (a share's token is no credential here; an unpaired browser reaches
+        // nothing but pairing), streamed and ranged, never inline as anything that runs, never stored (files/share.rs `Who::Browser`)
+        let device = crate::net::start::registry(&hub.cfg.home).and_then(|r| crate::auth::browser_device(&r, &req, &login));
+        if device.is_none() {
+            asset_json_response("401 Unauthorized", json!({"state":"unpaired"}))
+        } else {
+            use crate::files::share::{serve_file, serve_files_get, serve_share, Who};
+            let r = match req.route() { "/file" => serve_file(&hub, &mut writer, Who::Browser, &req).await, "/files/get" => serve_files_get(&hub, &mut writer, Who::Browser, &req).await, _ => serve_share(&hub, &mut writer, Who::Browser, &format!("browser:{}", device.as_deref().unwrap_or("")), &req).await };
+            if r.is_ok() { writer.shutdown().await.ok(); }
+            return Ok(());
+        }
+    } else if matches!(req.method.as_str(), "GET" | "HEAD") && (req.route() == "/solidcraft-web" || req.route().starts_with("/solidcraft-web/")) {
+        let device = crate::net::start::registry(&hub.cfg.home).and_then(|r| crate::auth::browser_device(&r, &req, &login));
+        if device.is_none() {
+            asset_json_response("401 Unauthorized", json!({"state":"unpaired"}))
+        } else {
+            if crate::solidcraft::web::serve_asset(&hub, &mut writer, &req).await.is_ok() {
+                writer.shutdown().await.ok();
+            }
+            return Ok(());
+        }
+    } else if matches!(req.method.as_str(), "POST" | "PUT") && req.route() == "/solidcraft-web/save" {
+        let registry = crate::net::start::registry(&hub.cfg.home);
+        let device = registry.as_ref().and_then(|r| crate::auth::browser_device(r, &req, &login));
+        let size = single_header(&req, "content-length").and_then(|v| v.parse::<usize>().ok());
+        if let (Some(device), Some(reg)) = (device, registry) {
+            if req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")) || size.is_none() {
+                asset_json_response("411 Length Required", json!({"ok":false,"error":"Content-Length required"}))
+            } else if let Some(len) = size.filter(|&n| n <= crate::files::ops::MAX_WRITE && n >= bytes.len() - end) {
+                let body = read_exact_body(&mut reader, bytes.split_off(end), len, Duration::from_secs(30)).await?;
+                if hub.setting("web.enabled").await.as_deref() != Some("1")
+                    || crate::auth::browser_device(&reg, &req, &login).as_ref() != Some(&device)
+                {
+                    asset_json_response("401 Unauthorized", json!({"state":"unpaired"}))
+                } else {
+                    let r = crate::solidcraft::web::handle_save(&hub, &req, body).await;
+                    crate::wire::response_for(r.status, &r.ctype, &r.extra, &r.body)
+                }
+            } else if size.is_some_and(|n| n > crate::files::ops::MAX_WRITE) {
+                asset_json_response("413 Payload Too Large", json!({"ok":false,"error":"file too large"}))
+            } else {
+                asset_json_response("400 Bad Request", json!({"ok":false,"error":"invalid request"}))
+            }
+        } else {
+            asset_json_response("401 Unauthorized", json!({"state":"unpaired"}))
+        }
+    } else if req.method == "POST" && req.route() == "/attach" {
+        let device = crate::net::start::registry(&hub.cfg.home).and_then(|r| crate::auth::browser_device(&r, &req, &login));
+        let size = single_header(&req, "content-length").and_then(|v| v.parse::<u64>().ok());
+        if device.is_none() {
+            asset_json_response("401 Unauthorized", json!({"state":"unpaired"}))
+        } else if req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")) {
+            asset_json_response("411 Length Required", json!({"ok":false,"error":"Content-Length required"}))
+        } else if let Some(len) = size {
+            let thread = crate::files::fm::from_uri(&req.param("thread"));
+            let key = crate::files::fm::from_uri(&req.param("key"));
+            let name = crate::files::fm::from_uri(&req.param("name"));
+            let known = !thread.is_empty() && hub.model().await.threads.get(&thread).map_or(false, |t| !t.deleted);
+            let lim = hub.setting(crate::files::attach::KEY).await.unwrap_or_default();
+            let cap = crate::files::attach::max_bytes(&lim).min(crate::api::STREAM_MAX);
+            if !known {
+                asset_json_response("404 Not Found", crate::files::attach::failed_plain(&thread, "No folder for this thread or project: unknown, deleted, removed or unavailable"))
+            } else if len > cap {
+                asset_json_response("413 Payload Too Large", crate::files::attach::failure(&thread, "upload.cap", &(cap / 1048576).to_string()))
+            } else if (bytes.len() - end) as u64 > len {
+                asset_json_response("400 Bad Request", crate::files::attach::failed_plain(&thread, "invalid request"))
+            } else {
+                let mut stream = (&bytes[end..]).chain(&mut reader);
+                let (status, v) = crate::files::attach::receive(&hub.cfg.home, &thread, &key, &name, len, &lim, crate::api::STREAM_MAX, &mut stream).await;
+                asset_json_response(status, v)
+            }
+        } else {
+            asset_json_response("411 Length Required", json!({"ok":false,"error":"Content-Length required"}))
+        }
+    } else if req.method == "GET" && (req.target == "/" || req.target.starts_with("/assets/")) {
+        let paired = crate::net::start::registry(&hub.cfg.home)
+            .and_then(|r| crate::auth::browser_device(&r, &req, &login)).is_some();
+        match static_asset(&req.target, paired) {
+            Some(asset) => asset.reply(&req),
+            None if !paired => json_response("401 Unauthorized", json!({"state":"unpaired"}), ""),
+            None => json_response("404 Not Found", json!({}), ""),
+        }
+    } else if req.method == "GET" && is_protected_asset(req.route()) {
+        let registry = crate::net::start::registry(&hub.cfg.home);
+        if registry.and_then(|r| crate::auth::browser_device(&r, &req, &login)).is_none() {
+            asset_json_response("401 Unauthorized", json!({"state":"unpaired"}))
+        } else {
+            let result = if let Some(handler) = hub.http_for(req.route()) {
+                handler.call(&hub, &req).await
+            } else if req.route() == "/message-image" {
+                crate::files::imgroutes::snapshot_response(&hub, &req, None).await
+            } else {
+                crate::api::HttpReply::text("404 Not Found", "Unavailable")
+            };
+            // Only carry the content disposition (and ETag for immutable /blob/ assets) from the underlying resource.
+            let is_blob = req.route().starts_with("/blob/");
+            let cache = if is_blob && matches!(result.status, "200 OK" | "304 Not Modified") {
+                "Cache-Control: private, max-age=31536000, immutable\r\n"
+            } else {
+                "Cache-Control: private, no-store\r\n"
+            };
+            let mut headers = format!(
+                "{cache}{}Cross-Origin-Resource-Policy: same-origin\r\n",
+                crate::files::serve::MEDIA_SECURITY_HEADERS
+            );
+            let is_svg = is_svg_content_type(&result.ctype);
+            let is_ring = req.route().starts_with("/ring/audio/");
+            for line in result.extra.lines() {
+                let trimmed = line.trim_end();
+                if (!is_svg && starts_with_ignore_ascii_case(trimmed, "content-disposition:"))
+                    || (is_blob && starts_with_ignore_ascii_case(trimmed, "etag:"))
+                    || (is_ring
+                        && (starts_with_ignore_ascii_case(trimmed, "accept-ranges:")
+                            || starts_with_ignore_ascii_case(trimmed, "content-range:")))
+                {
+                    headers.push_str(trimmed);
+                    headers.push_str("\r\n");
+                }
+            }
+            if is_svg {
+                headers.push_str("Content-Disposition: attachment\r\n");
+            }
+            crate::wire::response_for(result.status, &result.ctype, &headers, &result.body)
+        }
+    } else if req.method == "POST" && req.target == "/voice/in" {
+        let registry = crate::net::start::registry(&hub.cfg.home);
+        let device = registry.as_ref().and_then(|r| crate::auth::browser_device(r, &req, &login));
+        let size = single_header(&req, "content-length").and_then(|v| v.parse::<usize>().ok());
+        let status = if let (Some(device), Some(reg)) = (device, registry) {
+            if size.is_some_and(|n| n > 1 << 20) { "413 Payload Too Large" }
+            else if let Some(len) = size.filter(|&n| n >= bytes.len() - end
+                && !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))) {
+                let body = read_exact_body(&mut reader, bytes.split_off(end), len, Duration::from_secs(5)).await?;
+                if hub.setting("web.enabled").await.as_deref() != Some("1")
+                    || crate::auth::browser_device(&reg, &req, &login).as_ref() != Some(&device) { "401 Unauthorized" }
+                else if let (Some(service), Some(key)) = (hub.voice_service.get(), single_header(&req, "x-voice-session")) {
+                    let end_audio = single_header(&req, "x-voice-end") == Some("1");
+                    match service.browser_chunk(&device, key, body, end_audio) {
+                        Ok(client) => {
+                            let activity = crate::data::webpolicy::policy("POST /voice/in", &serde_json::Value::Null)
+                                == crate::data::webpolicy::Policy::Activity;
+                            reg.browser_connection(&device, client, activity);
+                            "200 OK"
+                        }
+                        Err(status) => status,
+                    }
+                } else { "403 Forbidden" }
+            } else { "400 Bad Request" }
+        } else { "401 Unauthorized" };
+        json_response(status, json!({}), "")
+    } else if req.method == "POST" && req.target == req.route() && req.route().starts_with("/auth/web/") {
+        let size = single_header(&req, "content-length").and_then(|v| v.parse::<usize>().ok());
+        if let Some(len) = size.filter(|&n| n <= 4096 && n >= bytes.len() - end
+            && !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))) {
+            req.body = read_exact_body(&mut reader, bytes.split_off(end), len, Duration::from_secs(5)).await?;
+            pair_response(&hub, &req, &login).await
+        } else {
+            json_response("400 Bad Request", json!({"state":"invalid_request"}), "")
+        }
+    } else {
+        route_json("404 Not Found", json!({}))
+    };
+    writer.write_all(&reply).await?;
+    writer.shutdown().await?;
+    Ok(())
+}
+
+fn is_browser_ws_target(target: &str) -> bool {
+    matches!(target, "/ws?data=1&enc=json" | "/ws?data=1&enc=json&z=deflate")
+}
+
+fn is_protected_asset(path: &str) -> bool {
+    matches!(path, "/files/get" | "/message-image" | "/webimg") ||
+        path.strip_prefix("/blob/").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) ||
+        // a ring recording (Settings › Ring): its handler still wants the link's own key (bots/ring.rs `RingAudio`)
+        path.strip_prefix("/ring/audio/").is_some_and(|id| crate::voice::ringbox::id_ok(id.trim_end_matches(".m4a"))) ||
+        path.strip_prefix("/bots/").and_then(|p| p.strip_suffix("/screen.jpg"))
+            .is_some_and(|id| {
+                let decoded = crate::term::driver::decode_owner(id);
+                let ok_part = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                match decoded.split_once('~') {
+                    Some((l, t)) => ok_part(l) && ok_part(t),
+                    None => ok_part(&decoded),
+                }
+            })
+}
+
+/// One of the client's own files. They hold nothing of the person's, so a browser may keep them.
+struct Asset {
+    mime: &'static str,
+    plain: &'static [u8],
+    gz: Option<&'static [u8]>,
+    /// Of the plain content. None: never kept (`/`, which is another page once the browser is unpaired).
+    etag: Option<&'static str>,
+}
+
+impl Asset {
+    /// Only for a caller that passed `static_asset`'s pairing check: a 304 confirms a tag. `no-cache` makes the browser ask again on every
+    /// load, so the first load after a hub update gets the new files.
+    fn reply(&self, req: &Req) -> Vec<u8> {
+        let Some(etag) = self.etag else {
+            return crate::wire::response_for("200 OK", self.mime, SECURITY_HEADERS, self.plain);
+        };
+        let headers = SECURITY_HEADERS.replacen("private, no-store", "private, no-cache", 1)
+            + &format!("ETag: {etag}\r\nVary: Accept-Encoding\r\n");
+        let opaque = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
+        if req.header("if-none-match").split(',').any(|tag| opaque(tag) == opaque(etag)) {
+            return crate::wire::response_for("304 Not Modified", self.mime, &headers, &[]);
+        }
+        match self.gz.filter(|_| crate::solidcraft::web::accepts_gzip(req)) {
+            Some(gz) => crate::wire::response_for("200 OK", self.mime, &format!("{headers}Content-Encoding: gzip\r\n"), gz),
+            None => crate::wire::response_for("200 OK", self.mime, &headers, self.plain),
+        }
+    }
+}
+
+fn static_asset(path: &str, paired: bool) -> Option<Asset> {
+    let out = static_asset_built(path, paired);
+    // a dev-profile hub serves the web client's dev-profile bundle (web/dist-dev-profile/, `bun web/build.ts --dev-profile`) when there is one
+    prof_only! { if let Some(built) = &out { if let Some(dev) = crate::devprof::web_asset(path) {
+        return Some(Asset { mime: built.mime, plain: &dev.plain, gz: built.gz.map(|_| &dev.gz[..]), etag: Some(&dev.etag) })
+    } } }
+    out
+}
+fn static_asset_built(path: &str, paired: bool) -> Option<Asset> {
+    macro_rules! plain {
+        ($path:literal) => { include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/dist/", $path)) }
+    }
+    // the compressed form and the tag: build.rs `web_assets`
+    macro_rules! etag {
+        ($path:literal) => { Some(include_str!(concat!(env!("OUT_DIR"), "/web/", $path, ".etag"))) }
+    }
+    macro_rules! asset {
+        ($mime:literal, $path:literal) => {
+            Some(Asset { mime: $mime, plain: plain!($path), gz: Some(include_bytes!(concat!(env!("OUT_DIR"), "/web/", $path, ".gz"))), etag: etag!($path) })
+        }
+    }
+    macro_rules! page {
+        ($path:literal) => { Some(Asset { mime: "text/html; charset=utf-8", plain: plain!($path), gz: None, etag: None }) }
+    }
+    match path {
+        "/" if paired => page!("index.html"),
+        "/" => page!("pair.html"),
+        "/assets/pair.js" => asset!("application/javascript", "assets/pair.js"),
+        "/assets/app.js" if paired => asset!("application/javascript", "assets/app.js"),
+        "/assets/mesh-worker.js" if paired => asset!("application/javascript", "assets/mesh-worker.js"),
+        "/assets/terminal.js" if paired => asset!("application/javascript", "assets/terminal.js"),
+        // the Files page's editor (CodeMirror 6, MIT), loaded when a text file first opens
+        "/assets/editor.js" if paired => asset!("application/javascript", "assets/editor.js"),
+        // the usage charts of Settings, Accounts, loaded when that page first opens
+        "/assets/usage-chart.js" if paired => asset!("application/javascript", "assets/usage-chart.js"),
+        "/assets/xterm.css" if paired => asset!("text/css", "assets/xterm.css"),
+        "/assets/style.css" => asset!("text/css", "assets/style.css"),
+        "/assets/favicon.svg" => asset!("image/svg+xml", "assets/favicon.svg"),
+        "/assets/favicon-light.svg" => asset!("image/svg+xml", "assets/favicon-light.svg"),
+        "/assets/notify.mp3" => Some(Asset { mime: "audio/mpeg", plain: plain!("assets/notify.mp3"), gz: None, etag: etag!("assets/notify.mp3") }),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, unix))]
+static FIXTURE_AUTHORITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(all(test, unix))]
+pub(crate) fn start_fixture_proxy(hub: &std::sync::Arc<crate::hub::Hub>) -> anyhow::Result<()> {
+    let Some(authority) = FIXTURE_AUTHORITY.get() else { return Ok(()) };
+    std::fs::write(hub.cfg.home.join("fixture-http-routes.json"), serde_json::to_vec(&hub.http_routes())?)?;
+    let value = std::env::var("BP_WEB_MASK_FIXTURE")?;
+    anyhow::ensure!(std::env::var("BACKPLANE_VAULT_KEYRING").as_deref() == Ok("file"));
+    anyhow::ensure!(crate::settings::vault::put("browser-fixture", &value, "Synthetic masking test", "fixture") == "ok");
+    let marker = format!("Mask check: {value}");
+    let listener = tokio::net::UnixListener::bind(hub.cfg.home.join("browser.sock"))?;
+    let hub = hub.clone();
+    tokio::spawn(async move {
+        hub.commit(&serde_json::json!({"$":"MessagePosted","thread":"t1","msg":"mask-check",
+            "role":"assistant","text":marker,"at":1700000100})).await.expect("fixture entry");
+        while let Ok((stream, _)) = listener.accept().await {
+            let hub = hub.clone();
+            tokio::spawn(async move { let _ = serve(hub, stream, authority).await; });
+        }
+    });
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "started by the test/web browser rig"]
+async fn isolated_browser_hub() {
+    use std::path::PathBuf;
+    assert!(std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none());
+    let root = PathBuf::from(std::env::var_os("BP_WEB_FIXTURE").expect("test/web rig directory"));
+    let home = root.join("hub");
+    std::fs::create_dir(&home).expect("new hub home");
+    if std::env::var_os("BP_WEB_STREAMER_FIXTURE").is_some() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::io::Write;
+        let accounts = home.join("providers/accounts-v1");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&accounts).unwrap();
+        let mut profiles = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(accounts.join("profiles.json")).unwrap();
+        let seed = serde_json::json!({"version":1,"profiles":[{
+            "id":"0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0","provider":"claude","label":"sam-design","epoch":1
+        }]});
+        profiles.write_all(seed.to_string().as_bytes()).unwrap();
+    }
+    if let Ok(url) = std::env::var("BP_WEB_ENTERPRISE_URL") {
+        // Only the opt-in test process can seed this new home. Restrict its
+        // synthetic credential to the fixture's ephemeral loopback listener.
+        let port = url.strip_prefix("http://127.0.0.1:").and_then(|p| p.parse::<u16>().ok()).unwrap();
+        assert!(port >= 3799);
+        crate::net::enterprise_hub::write_credentials(&home, &url, "bpe_u_browser_fixture").unwrap();
+    }
+    let port = std::env::var("BP_WEB_NATIVE_PORT").unwrap().parse::<u16>().unwrap();
+    let tls = std::env::var("BP_WEB_TLS_PORT").unwrap().parse::<u16>().unwrap();
+    assert!(port >= 3799 && tls >= 3799 && port != tls);
+    assert_eq!(PathBuf::from(std::env::var_os("BACKPLANE_AGENTS").unwrap()), root.join("agents"));
+    FIXTURE_AUTHORITY.set(format!("backplane.example.test:{tls}")).unwrap();
+    let project = root.join("project");
+    assert!(project.join("ecc83-pp.kicad_pro").is_file());
+    std::fs::write(project.join("sample.txt"), "Backplane fixture").unwrap();
+    if let Ok(seed) = std::env::var("BP_WEB_SEED_EVENTS") {
+        std::fs::copy(seed, home.join("events.jsonl")).expect("seed events.jsonl");
+        // a long log in a home the hub did not make is taken for a copy of a real hub's, unless the test says it made this one up
+        if std::env::var_os("BP_WEB_SEED_MADE_UP").is_some() { crate::copy::mark(&home) }
+    } else {
+        let mut log = [
+            serde_json::json!({"$":"ProjectCreated","id":"p1","title":"Browser fixture","root":project,"at":1700000000}),
+            serde_json::json!({"$":"ThreadCreated","id":"t1","project":"p1","title":"Browser test","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":1700000001}),
+        ].map(|e| e.to_string()).join("\n") + "\n";
+        for i in 0..45 {
+            let entry = serde_json::json!({"$":"MessagePosted","thread":"t1","msg":format!("history-{i}"),
+                "role":"assistant","text":format!("History entry {i}"),"at":1700000010+i});
+            log.push_str(&entry.to_string());
+            log.push('\n');
+        }
+        std::fs::write(home.join("events.jsonl"), log).unwrap();
+    }
+    crate::run(crate::Args { window: None, home, port, host: "127.0.0.1".into(), version: "test".into(),
+        commit: "test".into(), tailscale: false, https: false }).await.unwrap();
+}

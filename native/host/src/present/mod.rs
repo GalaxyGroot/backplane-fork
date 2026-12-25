@@ -1,0 +1,729 @@
+//! The Rust presenter (docs/PRESENTER-PORT.md). `Routed` is a `Presenter` that asks each ported `Screen` first and falls to the helper
+//! for what is not ported yet; a screen takes the same params the helper takes and returns what the helper's V returns.
+//! `BACKPLANE_PRESENTER_DUMP=<dir>` writes every `(params, helper output)` pair to `<dir>/views.jsonl` (0600): the input of the differential test.
+//! The dump holds message text, drafts and `session`: SYNTHETIC logs only. It is written only by a copy run, only while the helper is running, and only for a log under
+//! `copy::BIG_LOG` (a copy of a real store is far larger); `frames.jsonl` (the fold stream) and a frame index per view are the next step and not written yet.
+pub mod keys;
+pub mod panels;
+pub mod tokstats;
+pub mod picker;
+pub mod thread;
+pub mod mailpush;
+pub mod pushtext;
+pub mod design_mode;
+pub mod layout;
+pub mod layout_fit;
+pub mod rail;
+pub mod identity_context;
+pub mod viewer;
+pub mod settings;
+pub mod onboard;
+pub mod onboard_alwayson;
+pub mod onboard_cloud;
+pub mod onboard_uber;
+pub mod signin_there;
+pub mod botforms;
+pub mod swarmform;
+pub mod swarm_need;
+pub mod ready;
+pub mod badge;
+mod refusal;
+pub mod tz;
+pub mod window;
+#[cfg(test)] mod viewer_parity_tests;
+use crate::presenter::{Fut, Presenter};
+use serde_json::{json, Value};
+use std::{io::Write, path::PathBuf, sync::{Arc, Mutex}};
+pub mod screen;
+pub mod merged;
+pub mod sections;
+pub mod home;
+pub mod fleet;
+pub mod bot_tasks;
+pub mod linkopen;
+pub mod filelink;
+mod native_sidebar;
+
+/// One ported part of the presentation. `None`: not mine, ask the next one (finally the helper).
+pub trait Screen: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn view(&self, params: &Value) -> Option<Value>;
+    fn view_presented(&self, params: &Value) -> Option<crate::presenter::Presented> {
+        self.view(params).map(|value| crate::presenter::Presented { value, snap: None, snap_bots_in_body: false, picker_agents: None, thread_entries: None, viewer_mech: None, project_page: None })
+    }
+}
+
+pub struct Routed { helper: Arc<dyn Presenter>, screens: Vec<Box<dyn Screen>>, dump: Option<Mutex<std::fs::File>> }
+
+impl Routed {
+    pub fn new(helper: Arc<dyn Presenter>, screens: Vec<Box<dyn Screen>>, home: &std::path::Path, helper_running: bool) -> Routed {
+        let log = std::fs::metadata(home.join("events.jsonl")).map(|m| m.len()).unwrap_or(0);
+        Routed { helper, screens, dump: Self::open_dump(std::env::var_os("BACKPLANE_PRESENTER_DUMP").map(PathBuf::from), crate::copy::on(), helper_running, log) }
+    }
+    /// Refused (said once) unless: a copy run, the helper is running (nothing to record otherwise), and the log is small (`copy::BIG_LOG`): a dump of a real-size copy would hold real content.
+    fn open_dump(dir: Option<PathBuf>, copy: bool, helper_running: bool, log_bytes: u64) -> Option<Mutex<std::fs::File>> {
+        use crate::plat::fs::{DirBuilderExt, OpenOptionsExt};
+        let dir = dir?;
+        if !copy || !helper_running || log_bytes > crate::copy::BIG_LOG {
+            eprintln!("BACKPLANE_PRESENTER_DUMP ignored: it needs a copy run (BACKPLANE_COPY=1), a running helper and a log under {} bytes (synthetic logs only)", crate::copy::BIG_LOG);
+            return None
+        }
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
+        match std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(dir.join("views.jsonl")) {
+            Ok(f) => Some(Mutex::new(f)),
+            Err(e) => { eprintln!("BACKPLANE_PRESENTER_DUMP: {e}"); None }
+        }
+    }
+    fn dump(&self, params: &Value, out: &Value) {
+        if let Some(f) = &self.dump { if let Ok(mut f) = f.lock() { let _ = writeln!(f, "{}", json!({"params": params, "out": out})); } }
+    }
+}
+
+impl Presenter for Routed {
+    fn name(&self) -> &'static str { "routed (rust screens, then the helper)" }
+    fn fold<'a>(&'a self, frame: &'a Value) -> Fut<'a, ()> { self.helper.fold(frame) }
+    fn view<'a>(&'a self, params: &'a Value) -> Fut<'a, Value> {
+        Box::pin(async move {
+            // a request carrying the hub's own answers (reads: git.diff, mech.list, review pages...) is the helper's: only its Ui applies them, and a Rust screen would draw the
+            // thread as it was and drop them
+            // (a `fab.look` answer only feeds the header's Buy it, and the thread must not stop answering because the hub looked: every action that moves a thread sends one)
+            // (with no helper there is nothing to send the others to: the Rust screens apply them themselves (session/pages.rs), and a view that carries one is answered like any other)
+            let reads = params.get("reads").and_then(Value::as_array).map_or(false, |r| r.iter().any(|x| x["kind"] != "fab.look")) && !self.helper.absent();
+            if !reads { for s in &self.screens { if let Some(v) = s.view(params) { return Ok(v) } } }
+            let out = self.helper.view(params).await?;
+            self.dump(params, &out);
+            Ok(out)
+        })
+    }
+    fn view_presented<'a>(&'a self, params: &'a Value) -> Fut<'a, crate::presenter::Presented> {
+        Box::pin(async move {
+            let reads = params.get("reads").and_then(Value::as_array).map_or(false, |r| r.iter().any(|x| x["kind"] != "fab.look")) && !self.helper.absent();
+            if !reads { for s in &self.screens { if let Some(p) = s.view_presented(params) { return Ok(p) } } }
+            let out = self.helper.view(params).await?;
+            self.dump(params, &out);
+            Ok(crate::presenter::Presented { value: out, snap: None, snap_bots_in_body: false, picker_agents: None, thread_entries: None, viewer_mech: None, project_page: None })
+        })
+    }
+    fn ping(&self) -> Fut<'_, ()> { self.helper.ping() }
+    fn wants_log(&self) -> bool { self.helper.wants_log() }
+    fn restart(&self) -> Fut<'_, ()> { self.helper.restart() }
+    fn absent(&self) -> bool { self.helper.absent() }
+}
+
+/// The helper-less hub's base presenter: a view nothing ported answers says so (the session turns the error into the retryable PRESENTER_UNAVAILABLE) and
+/// nothing is folded into it, so it holds nothing and the hub does not feed it the log (`wants_log` is false).
+pub struct NotPorted;
+impl Presenter for NotPorted {
+    fn name(&self) -> &'static str { "not ported (no helper)" }
+    fn fold<'a>(&'a self, _frame: &'a Value) -> Fut<'a, ()> { Box::pin(async { Ok(()) }) }
+    fn view<'a>(&'a self, params: &'a Value) -> Fut<'a, Value> {
+        Box::pin(async move { anyhow::bail!("not ported: {} {}", params["target"]["kind"].as_str().unwrap_or("?"), params["action"].as_str().unwrap_or("")) })
+    }
+    fn ping(&self) -> Fut<'_, ()> { Box::pin(async { Ok(()) }) }
+    fn wants_log(&self) -> bool { false }
+    fn absent(&self) -> bool { true }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*; 
+
+    #[test]
+    fn plan_watches_matches_live_view_action_and_watch_split_on_all_real_inputs() {
+        let d = crate::plat::tmp::dir("watch-parity");
+        let root = d.to_string_lossy().into_owned();
+        std::fs::write(d.join("main.kicad_pcb"), "(kicad_pcb)").unwrap();
+        std::fs::write(d.join("main.kicad_sch"), "(kicad_sch)").unwrap();
+        std::fs::write(d.join("power.kicad_sch"), "(kicad_sch)").unwrap();
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub/with_sch.kicad_pcb"), "(kicad_pcb)").unwrap();
+        std::fs::write(d.join("sub/with_sch.kicad_sch"), "(kicad_sch)").unwrap();
+        std::fs::write(d.join("sub/alone.kicad_pcb"), "(kicad_pcb)").unwrap();
+        std::fs::create_dir_all(d.join("mfg/rev1")).unwrap();
+        std::fs::write(d.join("mfg/rev1/main-F_Cu.gbr"), "%FSLAX46Y46*%M02*").unwrap();
+
+        let mut st = crate::state::State::new();
+        st.apply_line(&json!({"$":"ProjectCreated","id":"p","title":"Board","root":root,"at":1}).to_string());
+        st.apply_line(&json!({"$":"ThreadCreated","id":"t","project":"p","title":"T","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}).to_string());
+
+        let ctx = layout::WatchContext::from_root(&root);
+        let mut resolver = layout::VersionSourceMap::new();
+        resolver.register(format!("{root}/.git"), root.clone());
+
+        let plan_for = |drafts: Value| {
+            let session = json!({"sel":"t","drafts":drafts,"panel":false,"info":{}});
+            let v = viewer::viewer_json(&st, &json!({}), &session).unwrap();
+            let l: layout::Layout = serde_json::from_value(v["layout"].clone()).unwrap();
+            (v, l.clone(), layout::plan_watches(&l, &ctx, &resolver).unwrap())
+        };
+        let sent_watch = |action: &str, base_drafts: Value| {
+            let session = json!({"sel":"t","drafts":base_drafts,"panel":false,"info":{}});
+            let out = viewer::view_action(&st, "h", &session, action).unwrap();
+            let txt = out.before[0]["text"].as_str().unwrap();
+            let msg: Value = serde_json::from_str(txt).unwrap();
+            (out.patch, msg["p"].clone())
+        };
+        // Exact mirror of `kicad/watch.rs:160-172` `watch_split` subscription calculation from a live `view_action` payload
+        let live_split_specs = |wp: &Value| {
+            let r = wp["root"].as_str().unwrap();
+            let path = wp["path"].as_str().unwrap_or("");
+            let board = wp["board"].as_str().unwrap_or("");
+            let f = crate::files::kicad::project::read(r);
+            let picked = !board.is_empty();
+            let own_sch = if picked {
+                board.strip_suffix(".kicad_pcb").map(|b| format!("{b}.kicad_sch")).filter(|p| std::path::Path::new(p).is_file()).unwrap_or_default()
+            } else { f.sch.clone() };
+            let sch = if path.is_empty() { own_sch.clone() } else { path.to_string() };
+            let pcb = if picked { board.to_string() } else { f.pcb.clone() };
+            let (sch_at, pcb_at) = if picked { (if path.is_empty() { own_sch.as_str() } else { path }, board) } else { (path, "") };
+            let mut out = vec![];
+            if !sch.is_empty() { out.push(layout::WatchSpec { kind: 1, key: crate::files::kicad::watch::key(1, r, sch_at), root: r.into(), path: sch_at.into() }); }
+            if !pcb.is_empty() {
+                out.push(layout::WatchSpec { kind: 0, key: crate::files::kicad::watch::key(0, r, pcb_at), root: r.into(), path: pcb_at.into() });
+                out.push(layout::WatchSpec { kind: 2, key: crate::files::kicad::watch::key(2, r, pcb_at), root: r.into(), path: pcb_at.into() });
+            }
+            out
+        };
+
+        // 1. Default Board (live view_action)
+        let (_, wp_board) = sent_watch("board", json!({}));
+        let (_, _, specs_board) = plan_for(json!({"@view:t": "board"}));
+        let pb = wp_board["path"].as_str().unwrap();
+        assert_eq!(specs_board, vec![layout::WatchSpec { kind: 0, key: crate::files::kicad::watch::key(0, &root, pb), root: root.clone(), path: pb.into() }]);
+
+        // 2. Standalone 3D (live view_action + watch.rs:132-133)
+        let (_, wp_3d) = sent_watch("3d", json!({}));
+        let (_, _, specs_3d) = plan_for(json!({"@view:t": "3d"}));
+        let p3d = wp_3d["path"].as_str().unwrap();
+        assert_eq!(specs_3d, vec![
+            layout::WatchSpec { kind: 2, key: crate::files::kicad::watch::key(2, &root, p3d), root: root.clone(), path: p3d.into() },
+            layout::WatchSpec { kind: 0, key: crate::files::kicad::watch::key(0, &root, p3d), root: root.clone(), path: p3d.into() },
+        ]);
+
+        // 3. Split (default board) vs live view_action("split")
+        let (_, wp_split_def) = sent_watch("split", json!({}));
+        let (_, _, specs_split_def) = plan_for(json!({"@view:t": "split"}));
+        assert_eq!(specs_split_def, live_split_specs(&wp_split_def));
+
+        // 4. Counterexample: Split with EXPLICITLY picked DEFAULT board (`main.kicad_pcb`) keys by absolute path, NOT ""
+        let (_, wp_split_exp_def) = sent_watch("split", json!({"@view.board:t": "main.kicad_pcb"}));
+        let (_, _, specs_split_exp_def) = plan_for(json!({"@view:t": "split", "@view.board:t": "main.kicad_pcb"}));
+        assert_eq!(specs_split_exp_def, live_split_specs(&wp_split_exp_def));
+        assert_eq!(specs_split_exp_def[1].path, format!("{root}/main.kicad_pcb"));
+
+        // 5. Split with picked alternate board WITH sibling schematic
+        let (_, wp_split_alt) = sent_watch("split", json!({"@view.board:t": "sub/with_sch.kicad_pcb"}));
+        let (_, _, specs_alt_sch) = plan_for(json!({"@view:t": "split", "@view.board:t": "sub/with_sch.kicad_pcb"}));
+        assert_eq!(specs_alt_sch, live_split_specs(&wp_split_alt));
+
+        // 6. Split with picked alternate board with NO sibling schematic -> Board + 3D ONLY
+        let (_, wp_split_alone) = sent_watch("split", json!({"@view.board:t": "sub/alone.kicad_pcb"}));
+        let (_, l_alone, specs_alone) = plan_for(json!({"@view:t": "split", "@view.board:t": "sub/alone.kicad_pcb"}));
+        assert_eq!(l_alone.tiles().len(), 2);
+        assert_eq!(specs_alone, live_split_specs(&wp_split_alone));
+
+        // 7. Child sheet inside Split vs live view_action("retry") on Split with @view.sheet
+        let child = format!("{root}/power.kicad_sch");
+        let (_, wp_split_child) = sent_watch("retry", json!({"@view:t": "split", "@view.sheet:t": child}));
+        let (_, _, specs_split_child) = plan_for(json!({"@view:t": "split", "@view.sheet:t": child}));
+        assert_eq!(specs_split_child, live_split_specs(&wp_split_child));
+
+        // 8. History single version & live `viewer::compare_path` diff vs live `viewer_json` key
+        let sha_a = "1111aaaa99998888777766665555444433332222";
+        let wa = crate::files::rv::hist_git(&format!("{root}/.git"), sha_a, &root, "main.kicad_pcb");
+        let (v_sv, _, specs_single_ver) = plan_for(json!({"@view:t": "board", "@view.file:t": wa}));
+        assert_eq!(specs_single_ver, vec![layout::WatchSpec { kind: 0, key: v_sv["key"].as_str().unwrap().into(), root: root.clone(), path: wa.clone() }]);
+        let cmp_live = viewer::compare_path(&format!("{root}/.git"), &root, sha_a, &format!("{root}/main.kicad_pcb"), 5).unwrap();
+        let (v_df, _, specs_diff) = plan_for(json!({"@view:t": "board", "@view.file:t": cmp_live}));
+        assert_eq!(specs_diff, vec![layout::WatchSpec { kind: 0, key: v_df["key"].as_str().unwrap().into(), root: root.clone(), path: cmp_live.clone() }]);
+
+        // 9. Gerbers with `noboard\n` via LIVE `viewer::view_action("gerbers\tboard")` on a boardless project
+        let d_nb = crate::plat::tmp::dir("watch-parity-noboard");
+        let root_nb = d_nb.to_string_lossy().into_owned();
+        std::fs::create_dir_all(d_nb.join("mfg/rev1")).unwrap();
+        std::fs::write(d_nb.join("mfg/rev1/b-F_Cu.gbr"), "%FSLAX46Y46*%M02*").unwrap();
+        let mut st_nb = crate::state::State::new();
+        st_nb.apply_line(&json!({"$":"ProjectCreated","id":"pnb","title":"NoBoard","root":root_nb,"at":1}).to_string());
+        st_nb.apply_line(&json!({"$":"ThreadCreated","id":"tnb","project":"pnb","title":"T","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}).to_string());
+        let mut sess_nb = json!({"sel":"tnb","drafts":{},"panel":false,"info":{}});
+        let out_nb = viewer::view_action(&st_nb, "h", &sess_nb, "gerbers\tboard").unwrap();
+        crate::session::patch::merge(&mut sess_nb, &out_nb.patch);
+        assert!(out_nb.before.is_empty(), "live view_action sends no watch for noboard Gerbers");
+        let v_nb = viewer::viewer_json(&st_nb, &json!({}), &sess_nb).unwrap();
+        let l_nb: layout::Layout = serde_json::from_value(v_nb["layout"].clone()).unwrap();
+        let specs_nb = layout::plan_watches(&l_nb, &layout::WatchContext::from_root(&root_nb), &resolver).unwrap();
+        assert_eq!(v_nb["key"].as_str(), Some(""));
+        assert_eq!(l_nb.tile("t1").unwrap().source, "");
+        assert!(specs_nb.is_empty());
+        let _ = std::fs::remove_dir_all(&d_nb);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rail_v_2a_layout_actions_watches_sessions_locks_versions_and_malformed_payloads() {
+        let _shows = viewer::shows_shared(); // the process's show table (viewer::SHOWS_TEST_LOCK)
+        let d = crate::plat::tmp::dir("rail-v-2a");
+        let root = d.to_string_lossy().into_owned();
+        std::fs::write(d.join("unit.kicad_pcb"), "(kicad_pcb)").unwrap();
+        std::fs::write(d.join("unit.kicad_sch"), "(kicad_sch)").unwrap();
+        std::fs::create_dir_all(d.join("mfg/rev1")).unwrap();
+        std::fs::write(d.join("mfg/rev1/unit-F_Cu.gbr"), "%FSLAX46Y46*%M02*").unwrap();
+        std::fs::create_dir_all(d.join("mech")).unwrap();
+        std::fs::write(d.join("mech/case.step"), "ISO-10303-21;").unwrap();
+
+        let mut st = crate::state::State::new();
+        st.apply_line(&json!({"$":"ProjectCreated","id":"p","title":"Board","root":root,"at":1}).to_string());
+        st.apply_line(&json!({"$":"ThreadCreated","id":"t","project":"p","title":"T","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}).to_string());
+
+        let set_of = |vo: &viewer::ViewOut| -> Value {
+            vo.before.iter().filter_map(|c| serde_json::from_str::<Value>(c["text"].as_str()?).ok()).find(|m| m["m"] == "kicad.watch.set").map(|m| m["p"].clone()).expect("a layout of several tiles watches through one kicad.watch.set")
+        };
+        let watch_msg = |vo: &viewer::ViewOut| -> Option<Value> {
+            vo.before.first().and_then(|c| serde_json::from_str::<Value>(c["text"].as_str()?).ok()).map(|m| m["p"].clone())
+        };
+
+        // 1. Two independent sessions on the same thread have independent per-session layouts
+        let mut sess_a = json!({"sel":"t","rid":1,"drafts":{"@view:t":"board","@view.at":format!("0|{root}|")},"panel":false,"info":{}});
+        let mut sess_b = json!({"sel":"t","rid":1,"drafts":{"@view:t":"schematic","@view.at":format!("1|{root}|")},"panel":false,"info":{}});
+
+        // Session A adds Gerbers beside Board -> emits exact kicad.watch for Gerbers and updates @view.at
+        let out = viewer::layout_action(&st, "h", &sess_a, Some(10), "en", "layout-add", r#"{"side":"right","kind":"gerbers"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo) = out else { panic!("expected Ok") };
+        assert!(watch_msg(&vo).is_some_and(|p| p.get("sources").is_some()), "two tiles: one set, not the single watch");
+        let set = set_of(&vo);
+        let g = set["sources"].as_array().unwrap().iter().find(|x| x["tile"] == "t2").expect("the Gerbers tile's source is in the set");
+        assert_eq!((g["kind"].as_str(), g["path"].as_str()), (Some("board"), Some(format!("{root}/mfg/rev1").as_str())));
+        crate::session::patch::merge(&mut sess_a, &vo.patch);
+        assert_eq!(sess_a["drafts"]["@view.at"], format!("0|{root}|{root}/mfg/rev1"));
+
+        // Session B is unaffected (still 1-tile Schematic)
+        let vb = viewer::viewer_json(&st, &json!({}), &sess_b).unwrap();
+        assert_eq!(vb["layout"]["root"]["kind"], "schematic");
+
+        // Session A picture has both tiles + viewer.rail[].present
+        let va = viewer::viewer_json(&st, &json!({}), &sess_a).unwrap();
+        let rail_row = |v: &Value, id: &str| v["rail"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
+        assert_eq!(rail_row(&va, "board")["present"], true);
+        assert_eq!(rail_row(&va, "board")["state"], "off");
+        assert_eq!(rail_row(&va, "gerbers")["present"], true);
+        assert_eq!(rail_row(&va, "gerbers")["state"], "on");
+
+        // 2. Optimistic close (`view ""`) with surviving sibling closes FOCUSED tile only (Gerbers), switches watch back to Board
+        let close_one = viewer::view_action_for(&st, "h", &sess_a, Some(10), "en", "", 0).unwrap();
+        let viewer::LayoutOut::Ok(vo_c1) = close_one else { panic!("expected close focused tile Ok") };
+        let wp_c1 = watch_msg(&vo_c1).expect("closing Gerbers tile must switch watch back to Board");
+        assert_eq!(wp_c1["kind"], "board");
+        assert_eq!(wp_c1["path"], "");
+        let mut sess_after_c1 = sess_a.clone();
+        crate::session::patch::merge(&mut sess_after_c1, &vo_c1.patch);
+        let l_c1: layout::Layout = serde_json::from_value(viewer::viewer_json(&st, &json!({}), &sess_after_c1).unwrap()["layout"].clone()).unwrap();
+        assert_eq!(l_c1.tiles().len(), 1);
+        assert_eq!(l_c1.tile("t1").unwrap().kind, layout::PageKind::Board);
+
+        // Closing the LAST tile stops the watch (`kind: ""`)
+        let close_last = viewer::layout_action(&st, "h", &sess_after_c1, Some(10), "en", "layout-close", r#"{"tile":"t1"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_cl) = close_last else { panic!("expected close last Ok") };
+        let wp_cl = watch_msg(&vo_cl).expect("closing last tile must stop watch");
+        assert_eq!(wp_cl["kind"], "");
+        assert_eq!(vo_cl.patch["drafts"]["@view.at"], "");
+
+        // 3. `layout-resize` with Diff up does NOT dismiss Diff and emits ZERO watches
+        let mut sess_diff = sess_a.clone();
+        sess_diff["panel"] = json!(true);
+        sess_diff["info"]["view.kind:t"] = json!("diff");
+        let res_diff = viewer::layout_action(&st, "h", &sess_diff, Some(10), "en", "layout-resize", r#"{"split":"s1","ratio":0.6,"bounds":[1000,800]}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_rd) = res_diff else { panic!("expected resize Ok") };
+        assert!(vo_rd.before.iter().all(|c| !c["text"].as_str().unwrap_or("").contains("kicad.watch")), "layout-resize must emit zero watches (the remembered layout is written, nothing is watched)");
+        assert!(vo_rd.patch.get("panel").is_none(), "layout-resize must NOT call pages::leave or dismiss Diff");
+
+        // 4. Hub-only KiCad guard (`resolve_kicad_guard`): NEVER trusts session["info"];
+        // holder's `clientHasKicad` derived by hub; non-holder cannot set locked/kicadTile/clientHasKicad;
+        // dialog of another project does not lock this one.
+        let l_multi: layout::Layout = serde_json::from_value(va["layout"].clone()).unwrap();
+        let g_holder = layout::resolve_kicad_guard(&l_multi, Some(&json!({"holder": 10})), false, Some(10), None, None);
+        assert!(g_holder.is_holder && g_holder.client_has_kicad && g_holder.kicad_tile.as_deref() == Some("t1"));
+        assert_eq!(layout::add(&l_multi, Some("t1"), layout::Side::Bottom, layout::Tile { id: "t3".into(), kind: layout::PageKind::Simulation, source: "unit.kicad_sch".into(), explicit: false, version: None, unresolved_version: false, overlay: None }, g_holder.client_has_kicad, g_holder.locked.as_deref()), Err(layout::Refusal::OneKicad));
+        assert_eq!(layout::Refusal::OneKicad.text_for("ja"), "KiCad タイルは 1 つまでです");
+        // Non-holder (99) trying to spoof locked/kicadTile has zero effect
+        let g_other = layout::resolve_kicad_guard(&l_multi, Some(&json!({"holder": 10})), true, Some(99), Some("t1"), Some("t1"));
+        assert!(!g_other.is_holder && !g_other.client_has_kicad && g_other.locked.is_none() && g_other.kicad_tile.is_none());
+        // Holder with hub dialog open -> locked automatically even without client_locked
+        let g_dlg = layout::resolve_kicad_guard(&l_multi, Some(&json!({"holder": 10})), true, Some(10), None, None);
+        assert_eq!(g_dlg.locked.as_deref(), Some("t1"));
+        assert_eq!(layout::Refusal::Locked.text_for("ja"), "KiCad でダイアログが開いています");
+        // Request-session info spoofing holder/dialogs is ignored by hub_kicad_guard
+        sess_a["info"]["editor.kicad.spoof"] = json!({"holder": 10, "dialogs": ["Fake"], "runtime": {"holder": 10}});
+        let spoof_close = viewer::layout_action(&st, "h", &sess_a, Some(10), "en", "layout-close", r#"{"tile":"t1","locked":"t1"}"#).unwrap();
+        assert!(matches!(spoof_close, viewer::LayoutOut::Ok(_)), "session info must never forge a KiCad lock");
+
+        // 5. Malformed payloads (bad JSON, unknown kind/side/mode, invalid overlay) return `invalidInput` refusal without mutating state
+        for (act, bad_val) in [
+            ("layout-add", "{not json"),
+            ("layout-add", r#"{"kind":"bogus","side":"right"}"#),
+            ("layout-add", r#"{"kind":"board","side":"diagonal"}"#),
+            ("layout-overlay", r#"{"base":"t1","overlay":"t2","mode":"bogus"}"#),
+            ("layout-overlay", r#"{"base":"t1","overlay":123}"#),
+        ] {
+            let r = viewer::layout_action(&st, "h", &sess_a, Some(10), "ja", act, bad_val).unwrap();
+            assert!(matches!(r, viewer::LayoutOut::Refused { code: "invalidInput", text: "無効なレイアウト要求です", .. }), "{act} {bad_val}");
+        }
+
+        // 6. Older existing Gerber set (`mfg/older`) is NOT falsely marked vanished; truly deleted set IS vanished
+        std::fs::create_dir_all(d.join("mfg/older")).unwrap();
+        std::fs::write(d.join("mfg/older/unit-F_Cu.gbr"), "%FSLAX46Y46*%M02*").unwrap();
+        let mut sess_old_g = json!({"sel":"t","rid":1,"drafts":{"@view:t":"board"},"panel":false,"info":{}});
+        let add_old = viewer::layout_action(&st, "h", &sess_old_g, Some(10), "en", "layout-add", r#"{"side":"right","kind":"gerbers","source":"mfg/older"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_og) = add_old else { panic!() };
+        crate::session::patch::merge(&mut sess_old_g, &vo_og.patch);
+        let v_og = viewer::viewer_json(&st, &json!({}), &sess_old_g).unwrap();
+        assert!(v_og["tiles"]["t2"].get("empty").is_none(), "existing non-newest Gerber set must NOT be marked vanished");
+        assert_eq!(v_og["tiles"]["t2"]["key"], format!("0|{root}|{root}/mfg/older"));
+
+        std::fs::remove_dir_all(d.join("mfg")).unwrap();
+        viewer::refresh_gerber_sets_for_root(&root); // what a watch start does: the picture itself touches no file
+        let v_vanished = viewer::viewer_json(&st, &json!({}), &sess_a).unwrap();
+        assert_eq!(v_vanished["tiles"]["t2"]["key"], "");
+        assert_eq!(v_vanished["tiles"]["t2"]["empty"], "No Gerber files in this project yet");
+        assert_eq!(v_vanished["tiles"]["t2"]["identity"]["missing"], true);
+
+        // Unresolved version tile: error state + key = "", and focusing it never watches live artwork
+        let mut sess_unres = json!({"sel":"t","rid":1,"drafts":{"@view:t":"board","@view.at":format!("0|{root}|")},"panel":false,"info":{}});
+        let bad_ver_layout = layout::add(
+            &layout::Layout::single(layout::Tile {
+                id: "t1".into(), kind: layout::PageKind::Board, source: "unit.kicad_pcb".into(), explicit: false,
+                version: Some(layout::TileVersion { source_id: "vsrc-unknown00000000".into(), id: "1111aaaa99998888777766665555444433332222".into(), label: "1111aaaa".into() }),
+                unresolved_version: false, overlay: None,
+            }).unwrap(),
+            Some("t1"), layout::Side::Right,
+            layout::Tile { id: "t2".into(), kind: layout::PageKind::Schematic, source: "unit.kicad_sch".into(), explicit: false, version: None, unresolved_version: false, overlay: None },
+            false, None,
+        ).unwrap();
+        sess_unres["drafts"]["@view.layout:t"] = json!(serde_json::to_string(&bad_ver_layout).unwrap());
+        let v_unres = viewer::viewer_json(&st, &json!({}), &sess_unres).unwrap();
+        assert_eq!(v_unres["tiles"]["t1"]["key"], "");
+        assert_eq!(v_unres["tiles"]["t1"]["error"], "Unresolved version");
+        let focus_unres = viewer::layout_action(&st, "h", &sess_unres, Some(10), "en", "layout-focus", r#"{"tile":"t1"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_fu) = focus_unres else { panic!() };
+        let set_fu = set_of(&vo_fu);
+        assert!(set_fu["sources"].as_array().unwrap().iter().all(|x| x["tile"] != "t1" && x["path"] != format!("{root}/unit.kicad_pcb")), "an unresolved version tile has no source, NEVER the live board: {set_fu}");
+
+        // 7. Unfocused Mech & Files tiles carry their own rel/dir; multi-tile `sheet_action` updates stored focused tile
+        let out_m = viewer::layout_action(&st, "h", &sess_b, Some(11), "en", "layout-add", r#"{"side":"right","kind":"mech","source":"mech/case.step"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_m) = out_m else { panic!() };
+        crate::session::patch::merge(&mut sess_b, &vo_m.patch);
+        let out_f = viewer::layout_action(&st, "h", &sess_b, Some(11), "en", "layout-focus", r#"{"tile":"t1"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_f) = out_f else { panic!() };
+        crate::session::patch::merge(&mut sess_b, &vo_f.patch);
+        let vb2 = viewer::viewer_json(&st, &json!({}), &sess_b).unwrap();
+        assert_eq!(vb2["tiles"]["t2"]["mech"]["rel"], "mech/case.step");
+        assert_eq!(vb2["tiles"]["t2"]["mech"]["name"], "case");
+        std::fs::write(d.join("power.kicad_sch"), "(kicad_sch)").unwrap();
+        let sh_out = viewer::sheet_action(&st, "h", &sess_b, &format!("{root}/power.kicad_sch")).unwrap();
+        crate::session::patch::merge(&mut sess_b, &sh_out.patch);
+        let vb_sh = viewer::viewer_json(&st, &json!({}), &sess_b).unwrap();
+        assert_eq!(vb_sh["tiles"]["t1"]["source"], "power.kicad_sch");
+
+        // 8. Linked thread Split with child sheet
+        let mut st_far = crate::state::State::new();
+        st_far.apply_line(&json!({"$":"ProjectCreated","id":"peer~p","title":"Remote","root":"/remote/proj","at":1}).to_string());
+        st_far.apply_line(&json!({"$":"ThreadCreated","id":"peer~t","project":"peer~p","title":"T","env":"local","branch":"","worktree":"/remote/wt","provider":"claude","model":"","at":2}).to_string());
+        let sess_far = json!({"sel":"peer~t","rid":1,"drafts":{"@view:peer~t":"split","@view.sheet:peer~t":"/remote/wt/power.kicad_sch"},"panel":false,"info":{}});
+        let v_far = viewer::viewer_json(&st_far, &json!({}), &sess_far).unwrap();
+        assert_eq!(v_far["layout"]["root"]["a"]["source"], "power.kicad_sch");
+
+        // 9. Idempotent `view-show` (`viewer_show_action`) NEVER closes an already-focused tile (multi-tile or legacy Files)
+        assert!(viewer::show_refusal("mech", "mech/case.step", &[root.clone()]).is_none());
+        let vs1 = viewer::viewer_show_action(&st, "h", &sess_b, Some(11), "en", "mech", &format!("{root}/mech/case.step")).unwrap();
+        let viewer::LayoutOut::Ok(vo_vs1) = vs1 else { panic!() };
+        crate::session::patch::merge(&mut sess_b, &vo_vs1.patch);
+        // Repeat show of already-focused Mech -> must stay open (2 tiles, focused on t2), NEVER close!
+        let vs2 = viewer::viewer_show_action(&st, "h", &sess_b, Some(11), "en", "mech", &format!("{root}/mech/case.step")).unwrap();
+        let viewer::LayoutOut::Ok(vo_vs2) = vs2 else { panic!() };
+        crate::session::patch::merge(&mut sess_b, &vo_vs2.patch);
+        let vb3 = viewer::viewer_json(&st, &json!({}), &sess_b).unwrap();
+        assert_eq!(vb3["layout"]["focus"], "t2");
+        assert_eq!(vb3["tiles"].as_object().unwrap().len(), 2);
+        assert_eq!(vb3["tiled"], true);
+
+        // Legacy single-tile mode: repeated `view-show files` does NOT close Files
+        let sess_files = json!({"sel":"t","rid":1,"drafts":{"@view:t":"files"},"panel":false,"info":{}});
+        let vs_files = viewer::viewer_show_action(&st, "h", &sess_files, None, "en", "files", "").unwrap();
+        let viewer::LayoutOut::Ok(vo_vf) = vs_files else { panic!() };
+        assert!(vo_vf.patch.as_object().unwrap().is_empty(), "repeated view-show files is an idempotent no-op");
+
+        // 10. Legacy replay parity: with no stored `@view.layout:t`, legacy actions NEVER write `@view.layout:t`
+        // and Review from a watched drawing emits exactly ONE stop command.
+        let mut s_leg = json!({"sel":"t","rid":1,"drafts":{},"panel":false,"info":{}});
+        for act in ["board", "schematic", "3d", "split", "mech", "files", "review", ""] {
+            if act == "review" {
+                let ob = viewer::view_action(&st, "h", &s_leg, "board").unwrap();
+                crate::session::patch::merge(&mut s_leg, &ob.patch);
+                let orv = viewer::view_action(&st, "h", &s_leg, "review").unwrap();
+                assert!(orv.patch["drafts"].get("@view.layout:t").is_none(), "legacy review must not write @view.layout");
+                let watch_stops = orv.before.iter().filter(|c| c["text"].as_str().is_some_and(|t| t.contains("\"kicad.watch\""))).count();
+                assert_eq!(watch_stops, 1, "Review from watched drawing must emit exactly ONE watch stop");
+                crate::session::patch::merge(&mut s_leg, &orv.patch);
+                continue;
+            }
+            let o = viewer::view_action(&st, "h", &s_leg, act).unwrap_or_else(|| panic!("legacy action {act:?} must be supported"));
+            assert!(o.patch["drafts"].get("@view.layout:t").is_none(), "legacy action {act:?} must never write @view.layout");
+            crate::session::patch::merge(&mut s_leg, &o.patch);
+        }
+
+        // 11. Item 2: Entering multi-tile from legacy Review preserves BOTH Review and Board;
+        // linked migration with picked board preserves picked sibling schematic.
+        let mut s_rev = json!({"sel":"t","rid":1,"drafts":{},"panel":false,"info":{}});
+        let (p_rev, _) = crate::session::pages::open_review(&s_rev, "h", "t", "bom", false);
+        crate::session::patch::merge(&mut s_rev, &p_rev);
+        assert_eq!(s_rev["drafts"]["@view:t"], "");
+        assert_eq!(s_rev["info"]["view.kind:t"], "review");
+        let add_from_rev = viewer::layout_action(&st, "h", &s_rev, Some(10), "en", "layout-add", r#"{"side":"right","kind":"board"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_afr) = add_from_rev else { panic!() };
+        crate::session::patch::merge(&mut s_rev, &vo_afr.patch);
+        let v_afr = viewer::viewer_json(&st, &json!({}), &s_rev).unwrap();
+        let kinds_afr: Vec<&str> = v_afr["tiles"].as_object().unwrap().values().filter_map(|t| t["kind"].as_str()).collect();
+        assert!(kinds_afr.contains(&"review") && kinds_afr.contains(&"board"), "entering multi-tile from Review must keep both Review and Board: {kinds_afr:?}");
+
+        let sess_far_picked = json!({"sel":"peer~t","rid":1,"drafts":{"@view:peer~t":"split","@view.board:peer~t":"alt/alt.kicad_pcb"},"panel":false,"info":{}});
+        let add_far = viewer::layout_action(&st_far, "h", &sess_far_picked, Some(10), "en", "layout-add", r#"{"side":"right","kind":"files"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_af) = add_far else { panic!() };
+        let mut s_far2 = sess_far_picked.clone();
+        crate::session::patch::merge(&mut s_far2, &vo_af.patch);
+        let v_far2 = viewer::viewer_json(&st_far, &json!({}), &s_far2).unwrap();
+        assert!(v_far2["tiles"].as_object().unwrap().values().any(|t| t["kind"] == "schematic" && t["source"] == "alt/alt.kicad_sch"), "linked migration must preserve picked sibling schematic: {}", v_far2["tiles"]);
+
+        // 12. Item 3: Leaving multi-tile to 1 tile clears stale @view.layout, @view.file, @view.sheet, @view.gerbers
+        let mut s_leave = json!({"sel":"t","rid":1,"drafts":{"@view:t":"schematic","@view.sheet:t":format!("{root}/power.kicad_sch"),"@view.file:t":format!("{root}/stale.kicad_pcb"),"@view.gerbers:t":"1"},"panel":false,"info":{}});
+        let add_l = viewer::layout_action(&st, "h", &s_leave, Some(10), "en", "layout-add", r#"{"side":"right","kind":"diff"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_al) = add_l else { panic!() };
+        crate::session::patch::merge(&mut s_leave, &vo_al.patch);
+        let close_sch = viewer::layout_action(&st, "h", &s_leave, Some(10), "en", "layout-close", r#"{"tile":"t1"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_cd) = close_sch else { panic!() };
+        crate::session::patch::merge(&mut s_leave, &vo_cd.patch);
+        assert_eq!(s_leave["drafts"]["@view.layout:t"], "");
+        assert_eq!(s_leave["drafts"]["@view.sheet:t"], "");
+        assert_eq!(s_leave["drafts"]["@view.file:t"], "");
+        assert_eq!(s_leave["drafts"]["@view.gerbers:t"], "");
+
+        // 13. Item 4: Unresolved historical tile surviving handoff stays stored & error; Retry never watches live board
+        let mut s_unres_surv = sess_unres.clone();
+        let close_live = viewer::layout_action(&st, "h", &s_unres_surv, Some(10), "en", "layout-close", r#"{"tile":"t2"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_cl) = close_live else { panic!() };
+        crate::session::patch::merge(&mut s_unres_surv, &vo_cl.patch);
+        assert!(!s_unres_surv["drafts"]["@view.layout:t"].as_str().unwrap_or("").is_empty(), "unresolved survivor must retain stored layout");
+        let v_us = viewer::viewer_json(&st, &json!({}), &s_unres_surv).unwrap();
+        assert_eq!(v_us["key"], "");
+        assert_eq!(v_us["error"], "Unresolved version");
+        let retry_us = viewer::view_action_for(&st, "h", &s_unres_surv, Some(10), "en", "retry", 5000).unwrap();
+        let viewer::LayoutOut::Ok(vo_ru) = retry_us else { panic!() };
+        assert!(watch_msg(&vo_ru).is_none_or(|p| p["kind"] == ""), "Retry on unresolved survivor must NEVER watch live artwork");
+
+        // 14. Item 5: Far Review watch stop carries `on`
+        let s_far_rev = json!({"sel":"peer~t","rid":1,"drafts":{"@view:peer~t":"board","@view.at":"0|/remote/wt|"},"panel":false,"info":{}});
+        let (_, far_rev_cmds) = crate::session::pages::open_review(&s_far_rev, "h", "peer~t", "bom", false);
+        let far_stop = far_rev_cmds.iter().find_map(|c| {
+            let v: Value = serde_json::from_str(c["text"].as_str()?).ok()?;
+            (v["m"] == "kicad.watch").then_some(v["p"].clone())
+        }).expect("far review must stop active watch");
+        assert_eq!(far_stop["on"], "peer");
+
+        // 15. Item 6: resolve_kicad_guard never trusts client_locked when hub_dialog_open == false;
+        // stored Split sheet change with non-Schematic leaf focused updates stored schematic leaf.
+        let g_no_dlg = layout::resolve_kicad_guard(&l_multi, Some(&json!({"holder": 10})), false, Some(10), Some("t1"), Some("t1"));
+        assert_eq!(g_no_dlg.locked, None, "client_locked must never lock when hub_dialog_open is false");
+
+        let mut s_sp = json!({"sel":"t","rid":1,"drafts":{"@view:t":"split"},"panel":false,"info":{}});
+        let mut l_sp = layout::derive_layout(&layout::DeriveInput { root: &root, open: "split", default_pcb: &format!("{root}/board.kicad_pcb"), default_sch: &format!("{root}/board.kicad_sch"), ..Default::default() });
+        l_sp.focus = Some("pcb".into()); // Board focused, NOT Schematic!
+        s_sp["drafts"]["@view.layout:t"] = json!(serde_json::to_string(&l_sp).unwrap());
+        let sh_sp = viewer::sheet_action_for(&st, "h", &s_sp, None, "en", &format!("{root}/power.kicad_sch")).unwrap();
+        let viewer::LayoutOut::Ok(vo_shsp) = sh_sp else { panic!() };
+        crate::session::patch::merge(&mut s_sp, &vo_shsp.patch);
+        let v_shsp = viewer::viewer_json(&st, &json!({}), &s_sp).unwrap();
+        assert_eq!(v_shsp["tiles"]["sch"]["source"], "power.kicad_sch", "sheet change in stored Split with Board focused must update Schematic leaf");
+
+        // 16. A plain `view` is always main's `view`: right after an agent's push it still toggles Files closed, as on main (nothing is inferred)
+        let sess_old_files = json!({"sel":"t","rid":1,"drafts":{"@view:t":"files"},"panel":false,"info":{}});
+        let _tok = viewer::issue_show("t", "files", "");
+        let old_ans = viewer::view_action_for(&st, "h", &sess_old_files, Some(42), "en", "files", 0).unwrap();
+        let viewer::LayoutOut::Ok(vo_oa) = old_ans else { panic!() };
+        assert_eq!(vo_oa.patch["drafts"]["@view:t"], "", "a plain `view files` right after a push closes Files, as on main");
+
+        // 17. Item 8: Empty Gerber directory (no `.gbr` members) is vanished via contained member check
+        std::fs::create_dir_all(d.join("mfg/empty_rev")).unwrap();
+        let mut s_g = json!({"sel":"t","rid":1,"drafts":{"@view:t":"board"},"panel":false,"info":{}});
+        let add_g = viewer::layout_action(&st, "h", &s_g, None, "en", "layout-add", r#"{"side":"right","kind":"gerbers","source":"mfg/empty_rev"}"#).unwrap();
+        let viewer::LayoutOut::Ok(vo_ag) = add_g else { panic!() };
+        crate::session::patch::merge(&mut s_g, &vo_ag.patch);
+        let v_g = viewer::viewer_json(&st, &json!({}), &s_g).unwrap();
+        assert_eq!(v_g["tiles"]["t2"]["key"], "");
+        assert_eq!(v_g["tiles"]["t2"]["identity"]["missing"], true);
+
+        // 18. Item 9: Unfocused tiles and ALL historical tiles never expose absolute paths, `.git`, or repo top
+        let v_no_abs = viewer::viewer_json(&st, &json!({}), &sess_b).unwrap();
+        let focus_id = v_no_abs["layout"]["focus"].as_str().unwrap().to_string();
+        let mut unfocused = 0;
+        for (id, tile) in v_no_abs["tiles"].as_object().unwrap() {
+            if *id == focus_id { continue }
+            unfocused += 1;
+            let k = tile["key"].as_str().unwrap_or("");
+            assert!(!k.contains(&root) && !k.contains(".git") && !k.starts_with('/'), "unfocused tile {id} key must not expose an absolute path or .git: {k}");
+            let l = tile["layers"].as_str().unwrap_or("");
+            assert!(!l.contains(&root) && !l.contains(".git"), "unfocused tile {id} layers must not expose an absolute path: {l}");
+        }
+        assert!(unfocused >= 1, "the check must cover an unfocused tile");
+        // a resolved historical tile (focused or not) carries an opaque key: never the repo top, the git dir or an absolute path
+        let sid = layout::opaque_source_id(&format!("{root}/.git"), &root);
+        let hist_tile = |id: &str, kind| layout::Tile { id: id.into(), kind, source: "unit.kicad_pcb".into(), explicit: false,
+            version: Some(layout::TileVersion { source_id: sid.clone(), id: "1111aaaa99998888777766665555444433332222".into(), label: "1111aaaa".into() }),
+            unresolved_version: false, overlay: None };
+        for focus in ["t1", "t2"] {
+            let mut hl = layout::add(&layout::Layout::single(hist_tile("t1", layout::PageKind::Board)).unwrap(), Some("t1"), layout::Side::Right,
+                layout::Tile { id: "t2".into(), kind: layout::PageKind::Schematic, source: "unit.kicad_sch".into(), explicit: false, version: None, unresolved_version: false, overlay: None }, false, None).unwrap();
+            hl.focus = Some(focus.into());
+            let sess_h = json!({"sel":"t","rid":1,"drafts":{"@view:t":"board","@view.layout:t":serde_json::to_string(&hl).unwrap()},"panel":false,"info":{}});
+            let vh = viewer::viewer_json(&st, &json!({}), &sess_h).unwrap();
+            let hk = vh["tiles"]["t1"]["key"].as_str().unwrap();
+            assert!(!hk.is_empty() && !hk.contains(&root) && !hk.contains(".git") && !hk.starts_with('/'), "historical tile key (focus {focus}) must be opaque and resolved: {hk}");
+            assert!(vh["tiles"]["t1"].get("error").is_none());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// An agent's show is applied only through its token (kind and full path unchanged, this thread), for every kind; the read-back settles exactly.
+    #[test]
+    fn rail_v_2a_show_tokens_apply_exactly_and_read_back_exactly() {
+        let _shows = viewer::shows_shared(); // the process's show table (viewer::SHOWS_TEST_LOCK)
+        let d = crate::plat::tmp::dir("rail-v-2a-show");
+        let root = d.to_string_lossy().into_owned();
+        for f in ["unit.kicad_pcb", "unit.kicad_sch"] { std::fs::write(d.join(f), "()").unwrap(); }
+        std::fs::create_dir_all(d.join("alt")).unwrap(); std::fs::write(d.join("alt/alt.kicad_pcb"), "()").unwrap();
+        std::fs::create_dir_all(d.join("mech")).unwrap(); std::fs::write(d.join("mech/case.step"), "ISO-10303-21;").unwrap();
+        std::fs::create_dir_all(d.join("mfg/rev1")).unwrap(); std::fs::write(d.join("mfg/rev1/u-F_Cu.gbr"), "%FSLAX46Y46*%M02*").unwrap();
+        let mut st = crate::state::State::new();
+        st.apply_line(&json!({"$":"ProjectCreated","id":"p","title":"Board","root":root,"at":1}).to_string());
+        // threads of its own (t2a, u2a): the show table is the process's, and another test's show on the same thread would supersede this one's
+        st.apply_line(&json!({"$":"ThreadCreated","id":"t2a","project":"p","title":"T","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}).to_string());
+        let idle = json!({"sel":"t2a","rid":1,"drafts":{},"panel":false,"info":{}});
+        let shows = [("board", format!("{root}/unit.kicad_pcb")), ("pcb", format!("{root}/alt/alt.kicad_pcb")), ("schematic", format!("{root}/unit.kicad_sch")), ("3d", format!("{root}/unit.kicad_pcb")),
+            ("gerbers", format!("{root}/mfg/rev1")), ("split", format!("{root}/unit.kicad_pcb")), ("mech", format!("{root}/mech/case.step")), ("3d", format!("{root}/mech/case.step")),
+            ("files", String::new()), ("browser", String::new()), ("review", String::new())];
+        for (k, p) in &shows {
+            let tok = viewer::issue_show("t2a", k, p);
+            assert!(!viewer::show_applied_by(&tok, 1) && viewer::show_refusal_of(&tok).is_none());
+            let viewer::LayoutOut::Ok(vo) = viewer::view_show_token(&st, "h", &idle, Some(1), "en", k, p, &tok).unwrap() else { panic!("{k} refused") };
+            assert!(vo.patch.as_object().is_some_and(|o| !o.is_empty()), "{k} {p}: the show applies");
+            assert!(viewer::show_applied_by(&tok, 1), "{k}");
+            // the same token with another kind, another path, another thread, or no token of the hub's: nothing applies
+            let k2 = if *k == "board" { "schematic" } else { "board" };
+            for (k2, p2, t2, why) in [(k2, p.as_str(), "t2a", "another kind"), (*k, "/elsewhere/x.kicad_pcb", "t2a", "another path"), (*k, p.as_str(), "u2a", "another thread")] {
+                let issued = viewer::issue_show(t2, if why == "another kind" { *k } else { k2 }, if why == "another path" { p.as_str() } else { p.as_str() });
+                let viewer::LayoutOut::Ok(none) = viewer::view_show_token(&st, "h", &idle, Some(1), "en", k2, p2, &issued).unwrap() else { panic!() };
+                assert!(none.patch.as_object().unwrap().is_empty() && none.before.is_empty(), "{k}: {why}: a token for something else applies nothing");
+            }
+            let viewer::LayoutOut::Ok(none) = viewer::view_show_token(&st, "h", &idle, Some(1), "en", k, p, "show-nonsense").unwrap() else { panic!() };
+            assert!(none.patch.as_object().unwrap().is_empty(), "an unknown token applies nothing");
+            let viewer::LayoutOut::Ok(none) = viewer::view_show_token(&st, "h", &idle, Some(1), "en", k, p, "").unwrap() else { panic!() };
+            assert!(none.patch.as_object().unwrap().is_empty(), "an empty token applies nothing");
+        }
+        // another thread's token never applies here
+        let other = viewer::issue_show("u2a", "board", &format!("{root}/unit.kicad_pcb"));
+        let viewer::LayoutOut::Ok(none) = viewer::view_show_token(&st, "h", &idle, Some(1), "en", "board", &format!("{root}/unit.kicad_pcb"), &other).unwrap() else { panic!() };
+        assert!(none.patch.as_object().unwrap().is_empty());
+
+        // the read-back: exact page and source, the project's own file resolved to its name first
+        let dflt = viewer::ShowDefaults { root: root.clone(), pcb: format!("{root}/unit.kicad_pcb"), sch: format!("{root}/unit.kicad_sch"), set: format!("{root}/mfg/rev1") };
+        let want = |k: &str, p: &str| viewer::show_want(k, p, &root, &dflt);
+        let own = want("board", &format!("{root}/unit.kicad_pcb"));
+        assert!(viewer::show_settled(&own, &json!({"open":"board","key":format!("0|{root}|")}), &dflt), "a key with no path is the project's own board");
+        assert!(viewer::show_settled(&own, &json!({"open":"board","key":format!("0|{root}|{root}/unit.kicad_pcb")}), &dflt));
+        assert!(viewer::show_settled(&want("board", ""), &json!({"open":"board","key":format!("0|{root}|")}), &dflt), "a show with no path is the project's own board");
+        assert!(!viewer::show_settled(&own, &json!({"open":"board","key":format!("0|{root}|{root}/alt/alt.kicad_pcb")}), &dflt), "another board");
+        assert!(!viewer::show_settled(&own, &json!({"open":"board","key":format!("0|{root}|x{root}/unit.kicad_pcb")}), &dflt), "no suffix matching");
+        let alt = want("pcb", &format!("{root}/alt/alt.kicad_pcb"));
+        assert!(!viewer::show_settled(&alt, &json!({"open":"board","key":format!("0|{root}|")}), &dflt), "the own board is not the alt board");
+        for bad in [json!({}), json!({"open":"board"}), json!({"open":"board","key":""}), json!({"key":format!("0|{root}|")}), json!({"open":"schematic","key":format!("0|{root}|")})] {
+            assert!(!viewer::show_settled(&own, &bad, &dflt), "{bad}");
+        }
+        assert!(!viewer::show_settled(&own, &json!({"open":"board","gerbers":true,"key":format!("0|{root}|")}), &dflt), "Gerbers are not the board");
+        let set = want("gerbers", "");
+        assert!(viewer::show_settled(&set, &json!({"open":"board","gerbers":true,"key":format!("0|{root}|")}), &dflt));
+        assert!(!viewer::show_settled(&set, &json!({"open":"board","key":format!("0|{root}|")}), &dflt));
+        let mech = want("mech", &format!("{root}/mech/case.step"));
+        assert!(viewer::show_settled(&mech, &json!({"open":"mech","part":"mech/case.step"}), &dflt));
+        for bad in [json!({"open":"mech","part":""}), json!({"open":"mech"}), json!({"open":"mech","part":"mech/other.step"}), json!({"open":"mech","part":"x/mech/case.step"})] { assert!(!viewer::show_settled(&mech, &bad, &dflt), "{bad}"); }
+        assert!(viewer::show_settled(&want("browser", ""), &json!({"open":"browser"}), &dflt));
+        // Split settles on the board its panes draw, not on the Split's own key
+        let split = want("split", &format!("{root}/alt/alt.kicad_pcb"));
+        let panes = |board: &str| json!({"open":"split","key":format!("split|{root}|"),"panes":[format!("1|{root}|"), format!("0|{root}|{board}"), format!("2|{root}|{board}")]});
+        assert!(viewer::show_settled(&split, &panes(&format!("{root}/alt/alt.kicad_pcb")), &dflt));
+        assert!(!viewer::show_settled(&split, &panes(""), &dflt), "the own board is not the alt board");
+        assert!(!viewer::show_settled(&split, &json!({"open":"split","key":format!("split|{root}|")}), &dflt), "the Split's own key says nothing of its board");
+        assert!(viewer::show_settled(&want("split", ""), &panes(""), &dflt));
+        // a named Files folder or file settles only on that folder or that file's preview; no folder named is the page alone
+        assert!(viewer::show_settled(&want("files", ""), &json!({"open":"files"}), &dflt));
+        assert!(viewer::show_settled(&want("files", &format!("{root}/mech")), &json!({"open":"files","dir":"mech"}), &dflt));
+        assert!(!viewer::show_settled(&want("files", &format!("{root}/mech")), &json!({"open":"files","dir":""}), &dflt));
+        let txt = want("files", &format!("{root}/mech/notes.txt"));
+        assert_eq!(txt.kind, "file");
+        assert!(viewer::show_settled(&txt, &json!({"open":"text","file":format!("/img?path={}", root.replace('/', "%2F") + "%2Fmech%2Fnotes.txt")}), &dflt));
+        assert!(!viewer::show_settled(&txt, &json!({"open":"text","file":format!("/img?path={}", root.replace('/', "%2F") + "%2Fmech%2Fother.txt")}), &dflt));
+        assert!(!viewer::show_settled(&txt, &json!({"open":"files","dir":"mech"}), &dflt), "the folder is not the file's preview");
+        // (a repeated identical show: the picture already shows it, so it settles with no newer report)
+
+        // under a KiCad holder's dialog a show may only re-show the locked tile with the source it names
+        let board = layout::derive_layout(&layout::DeriveInput { root: &root, open: "board", picked_board: "alt/alt.kicad_pcb", ..Default::default() });
+        let lid = board.tiles()[0].id.clone();
+        assert!(viewer::show_preserves_locked(&board, &lid, Some(layout::PageKind::Board), "alt/alt.kicad_pcb"));
+        assert!(!viewer::show_preserves_locked(&board, &lid, Some(layout::PageKind::Board), "unit.kicad_pcb"), "another board is refused");
+        assert!(!viewer::show_preserves_locked(&board, &lid, Some(layout::PageKind::Board), ""), "an empty source is never the same");
+        assert!(!viewer::show_preserves_locked(&board, &lid, Some(layout::PageKind::Schematic), "alt/alt.kicad_pcb"));
+        assert!(!viewer::show_preserves_locked(&board, &lid, None, "alt/alt.kicad_pcb"), "Split is not the locked page");
+    }
+
+    /// A remembered layout is restored only for what resolves now: a live drawing's file exists, a version's revision holds the file; fewer than two left applies
+    /// nothing; and when what can be remembered of a layout is fewer than two tiles the saved layout is cleared.
+    #[test]
+    fn rail_2b_memory_resolves_files_and_revisions_before_it_restores_and_clears_what_cannot_be_kept() {
+        let d = crate::plat::tmp::dir("rail-2b-resolve");
+        let root = d.to_string_lossy().into_owned();
+        for f in ["unit.kicad_pcb", "unit.kicad_sch", "extra.kicad_pcb"] { std::fs::write(d.join(f), "()").unwrap(); }
+        let git = |args: &[&str]| { let o = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).current_dir(&d).output().unwrap(); assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr)); String::from_utf8_lossy(&o.stdout).trim().to_string() };
+        git(&["init", "-q"]); git(&["add", "unit.kicad_pcb"]); git(&["commit", "-q", "-m", "one"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let mut st = crate::state::State::new();
+        st.apply_line(&json!({"$":"ProjectCreated","id":"p","title":"Board","root":root,"at":1}).to_string());
+        st.apply_line(&json!({"$":"ThreadCreated","id":"tv","project":"p","title":"T","env":"local","branch":"","worktree":"","provider":"claude","model":"","at":2}).to_string());
+        let key = viewer::memory_key(&root);
+        let sid = layout::opaque_source_id(&format!("{root}/.git"), &root);
+        let tile = |id: &str, kind, src: &str, v: Option<&str>| layout::Tile { id: id.into(), kind, source: src.into(), explicit: true, version: v.map(|s| layout::TileVersion { source_id: sid.clone(), id: sha.clone(), label: s.into() }), unresolved_version: false, overlay: None };
+        let mut l = layout::Layout::single(tile("t1", layout::PageKind::Board, "unit.kicad_pcb", None)).unwrap();
+        for t in [tile("t2", layout::PageKind::Schematic, "unit.kicad_sch", None), tile("t3", layout::PageKind::Board, "extra.kicad_pcb", None), tile("t4", layout::PageKind::Board, "unit.kicad_pcb", Some("v1")), tile("t5", layout::PageKind::Board, "gone.kicad_pcb", Some("v2"))] {
+            l = layout::add(&l, None, layout::Side::Right, t, false, None).unwrap();
+        }
+        st.apply_line(&json!({"$":"SettingSet","key":key,"value":serde_json::to_string(&l).unwrap(),"at":3}).to_string());
+        let fresh = json!({"sel":"tv","rid":1,"drafts":{},"panel":false,"info":{}});
+        let restored = |st: &crate::state::State| -> Vec<String> {
+            match viewer::apply_memory(st, "h", &fresh, Some(2), "en", false) {
+                Some(viewer::LayoutOut::Ok(vo)) => { let mut s = fresh.clone(); crate::session::patch::merge(&mut s, &vo.patch); serde_json::from_str::<layout::Layout>(s["drafts"]["@view.layout:tv"].as_str().unwrap()).unwrap().tiles().iter().map(|t| t.id.clone()).collect() }
+                _ => vec![],
+            }
+        };
+        // the revision lacks gone.kicad_pcb: that tile is left out; the others come back
+        assert_eq!(restored(&st), ["t1", "t2", "t3", "t4"]);
+        // two named files deleted: the Schematic and the extra board: t1 and the versioned t4 remain: two
+        std::fs::remove_file(d.join("unit.kicad_sch")).unwrap(); std::fs::remove_file(d.join("extra.kicad_pcb")).unwrap();
+        assert_eq!(restored(&st), ["t1", "t4"], "tiles whose files are gone are dropped");
+        // and with the live board gone as well fewer than two are left: nothing applies
+        std::fs::remove_file(d.join("unit.kicad_pcb")).unwrap();
+        assert!(restored(&st).is_empty(), "fewer than two resolvable tiles: nothing applies");
+        // the writer clears the saved layout when what can be kept of a layout is fewer than two tiles (an unresolved version is not kept)
+        let mut bad = layout::Layout::single(tile("t1", layout::PageKind::Board, "unit.kicad_pcb", None)).unwrap();
+        bad = layout::add(&bad, None, layout::Side::Right, layout::Tile { unresolved_version: true, ..tile("t2", layout::PageKind::Board, "unit.kicad_pcb", Some("v")) }, false, None).unwrap();
+        let s = json!({"sel":"tv","rid":1,"drafts":{"@view:tv":"board","@view.layout:tv":serde_json::to_string(&bad).unwrap()},"panel":false,"info":{}});
+        let viewer::LayoutOut::Ok(vo) = viewer::layout_action(&st, "h", &s, Some(1), "en", "layout-focus", r#"{"tile":"t1"}"#).unwrap() else { panic!() };
+        let wrote: Vec<Value> = vo.before.iter().filter_map(|c| serde_json::from_str::<Value>(c["text"].as_str()?).ok()).filter(|x| x["m"] == "setting.set").map(|x| x["p"].clone()).collect();
+        assert_eq!(wrote.len(), 1, "{wrote:?}"); assert_eq!(wrote[0]["value"], "", "fewer than two keepable tiles clear the saved layout, not keep the previous one");
+    }
+
+}

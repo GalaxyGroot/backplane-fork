@@ -1,0 +1,23 @@
+dist/
+!web/dist/
+build/
+*.js.map
+/tmp/
+.DS_Store
+.claude/
+node_modules/
+.env
+__pycache__/
+# Rust build output
+native/host/target
+native/host/target-guard
+native/gpui/target
+native/voice/target
+native/guard/target
+native/*/target-wincheck
+.lowmem/
+.bp-keep
+
+# a hub test that writes its vault beside the crate (never commit one)
+native/host/secrets/
+web/dist-dev-profile/
