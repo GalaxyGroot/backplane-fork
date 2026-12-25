@@ -3,13 +3,8 @@
 # installers, each answering --version; and the onboarding presenter tests. Its own file, so it does not collide with ci.yml (the ci-matrix branch edits that).
 name: windows-install
 on:
+  # this fork: started by hand only
   workflow_dispatch:
-  pull_request:
-    types: [opened, synchronize, reopened, closed]
-    paths: ['native/host/src/kicad/install.rs', 'native/host/src/settings/tools_install.rs', 'native/host/src/present/onboard.rs', 'native/host/src/kicad/ipc.rs', '.github/workflows/windows-install.yml']
-  push:
-    branches: [main]
-    paths: ['native/host/src/kicad/install.rs', 'native/host/src/settings/tools_install.rs', '.github/workflows/windows-install.yml']
 concurrency:
   group: windows-install-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

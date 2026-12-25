@@ -2,19 +2,13 @@
 # Per push: the quick set (800x600 and 1280x720 at 100%). By hand or nightly: the whole matrix, one job per size.
 name: e2e-sizes
 on:
+  # this fork: started by hand only
   workflow_dispatch:
     inputs:
       full:
         description: "every size and text scale (otherwise the quick set)"
         type: boolean
         default: true
-  pull_request:
-    types: [opened, synchronize, reopened, closed]
-    paths:
-      - "native/gpui/**"
-      - "test/e2e/layout/**"
-      - "scripts/e2e-sizes.sh"
-      - ".github/workflows/e2e-sizes.yml"
 env:
   # rust-cache hashes CARGO* and RUST* variables. Match the jobs that seed
   # the shared debug caches on main, including their diagnostic settings.

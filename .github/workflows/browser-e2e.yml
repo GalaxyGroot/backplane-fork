@@ -6,29 +6,8 @@
 #   cef-missing: the cef client with no runtime beside it: it must start, say why in the Browser tab and show the hub's frames.
 name: browser-e2e
 on:
+  # this fork: started by hand only
   workflow_dispatch:
-  pull_request:
-    types: [opened, synchronize, reopened, closed]
-    paths:
-      - 'native/gpui/**'
-      - 'native/host/src/term/browser*/**'
-      - 'native/host/src/term/browser.rs'
-      - 'tools/browser/**'
-      - 'test/browser/**'
-      - 'scripts/cef-runtime-files.sh'
-      - 'scripts/cef-mac-helpers.sh'
-      - '.github/workflows/browser-e2e.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'native/gpui/**'
-      - 'native/host/src/term/browser*/**'
-      - 'native/host/src/term/browser.rs'
-      - 'tools/browser/**'
-      - 'test/browser/**'
-      - 'scripts/cef-runtime-files.sh'
-      - 'scripts/cef-mac-helpers.sh'
-      - '.github/workflows/browser-e2e.yml'
 # a new push to a pull request cancels its older run; a run for main is never cancelled (each main commit keeps its own result)
 concurrency:
   group: browser-e2e-${{ github.event.pull_request.number || github.sha }}

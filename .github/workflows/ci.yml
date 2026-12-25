@@ -3,10 +3,7 @@ name: ci
 # change touches (a pull request runs those; main runs everything), and whose machines the heavy jobs use (ours when the run is trusted and the
 # repo variable CI_RUNNERS names the system, GitHub's otherwise). `check` is the one result to wait for.
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, closed]
-  push:
-    branches: [main]
+  # this fork: started by hand only
   workflow_dispatch:
     inputs:
       runners:
